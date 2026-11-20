@@ -1,0 +1,1569 @@
+#!/bin/sh
+
+set -eu
+
+program=${0##*/}
+reconnect_delay=${SSHP_RECONNECT_DELAY:-2}
+# --check is the non-interactive, read-only probe.  The interactive session path
+# may reconnect forever (a human is watching and can Ctrl-C), but --check has no
+# terminal and no human: a remote that accepts the TCP connection and then drops
+# it would spin `while :` forever.  Cap the reconnect attempts for --check only;
+# the interactive path keeps its unbounded retry.
+check_reconnect_attempts=3
+ssh_binary=${SSHP_SSH:-}
+sshp_noninteractive_output_limit=65536
+ssh_runtime_directory=''
+remote_platform=''
+windows_input_pid=''
+# The absolute Zellij path the Windows probe reported in `__SSHP_ZELLIJ__:`.
+# Set by prepare_remote on the READY branch, consumed by
+# build_windows_session_command.  Empty means "the probe never told us", which
+# refuses the session -- it is never a licence to fall back to a bare name.
+windows_zellij_path=''
+windows_session_command=''
+# The twin's bound, in sshp.ps1's Get-WindowsSessionCommand.  Named here rather
+# than inlined so smoke/19 can read BOTH values out of the two assets and refuse
+# to pass if they ever disagree -- a restated constant is a constant that drifts.
+windows_zellij_path_limit=1024
+# The session name rides the SAME `powershell.exe ... -EncodedCommand` command
+# line as the resolved Zellij path, so it needs a budget too -- and until
+# 2026-11-05 it had none: only the charset was guarded, while the PATH next to
+# it was bounded at 1024.  Measured then: a 4000-character name built a
+# 10986-character command line, past the 8125 at which powershell.exe truncates,
+# so the tail -- including the closing quote -- was dropped silently and the
+# session started with something nobody asked for.  With both values bounded at
+# 1024 the worst case stays near 5.9K.  Same value as the twin's; smoke/19 reads
+# both out of the assets rather than restating them.
+session_name_limit=1024
+
+usage() {
+    cat <<EOF
+Usage: $program [--check] <ssh-host-or-alias> [session-name]
+
+Attach to a persistent tmux, GNU screen, or Zellij session on an SSH host.
+The default session name is ghostty.
+On a missing dependency, the first connection asks before installing it.
+The --check mode only probes and never installs anything.
+
+Examples:
+  $program build-host
+  $program build-host work
+  $program --check build-host
+EOF
+}
+
+fail() {
+    printf '%s\n' "$program: $1" >&2
+    exit 2
+}
+
+resolve_ssh_binary() {
+    if [ -n "$ssh_binary" ]; then
+        # `-x` tests the SEARCH BIT, which every directory has, so a directory
+        # passed this guard and the failure came back as exit 126 with the
+        # remote blamed ("remote dependency probe failed for both Unix and
+        # Windows shells") -- measured 2026-10-27.  `-f` follows symlinks, so a
+        # symlink to a real executable still works.
+        if [ -e "$ssh_binary" ] && [ ! -f "$ssh_binary" ]; then
+            fail "SSHP_SSH must be a regular file: $ssh_binary"
+        fi
+        [ -x "$ssh_binary" ] || fail "SSHP_SSH is not executable: $ssh_binary"
+        return
+    fi
+
+    ssh_binary=$(command -v ssh 2>/dev/null || true)
+    [ -n "$ssh_binary" ] || fail 'OpenSSH client is required; install ssh or set SSHP_SSH'
+}
+
+# The guard above tests the SEARCH BIT: it says the file MAY be executed, not
+# that it CAN be.  Measured 2026-10-30 -- three ordinary shapes pass both the
+# regular-file rule and `-x` and then make the SHELL (not the tool) report 126
+# ("found but cannot be executed") or 127 ("not found", which is how a missing
+# interpreter comes back) on every call: a 0755 file of plain text, a script
+# whose interpreter does not exist, and a script whose shebang line ends in CR
+# (a file last edited on Windows).  All three used to surface here as
+# "remote dependency probe failed for both Unix and Windows shells" with exit
+# 126/127 -- outside the documented contract, and blaming the REMOTE host for a
+# LOCAL misconfiguration.  The Windows twin refuses the same configuration with
+# exit 2 and "SSHP_SSH cannot be launched" (smoke/12).
+#
+# POSIX has no primitive that answers "would exec(2) succeed"; the cheap
+# discriminators were measured and every one of them lies.  An EXIT-trap
+# sentinel runs after a failed exec under dash but not under sh, bash or zsh;
+# `set -e` plus a sentinel cannot tell a launch failure from a wrapper that
+# legitimately exits 255; and the shell's own exec diagnostic cannot be
+# separated from the child's, because redirections apply BEFORE the exec
+# attempt.  So the question is settled the only way that is a measurement
+# rather than a model: run the file.  `-V` is the argument the twin probes
+# with; it opens no connection.  Only the shell's own two codes count -- 0 from
+# real OpenSSH, 255 from a wrapper that rejects the flag, anything else: the
+# file DID run, and a file that runs is never refused here.  That last part is
+# what keeps a REMOTE 126/127 (a working ssh whose remote command failed)
+# reported as a remote failure.
+#
+# Called only from a branch that is already failing, so a working configuration
+# pays nothing and no fixture's call plan shifts.  Only an explicit SSHP_SSH is
+# probed: a PATH-resolved ssh is the twin's unprobed branch too.  Residual
+# boundary: a wrapper that answers 126/127 to `-V` yet works for real calls is
+# refused -- on a call that had already failed -- and named; real OpenSSH exits
+# 0.
+refuse_unlaunchable_ssh_binary() {
+    case "${1:-}" in
+        126|127) ;;
+        *) return 0 ;;
+    esac
+    [ -n "${SSHP_SSH:-}" ] || return 0
+    ssh_launch_probe_status=0
+    "$ssh_binary" -V </dev/null >/dev/null 2>&1 || ssh_launch_probe_status=$?
+    case "$ssh_launch_probe_status" in
+        126|127) fail "SSHP_SSH cannot be launched: $ssh_binary" ;;
+    esac
+    return 0
+}
+
+is_nonnegative_integer() {
+    case "$1" in
+        ''|*[!0123456789]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_bounded_nonnegative_integer() {
+    # Same 32-bit bound the Windows twin's [int]::TryParse enforces.  The
+    # charset-only check used to accept a 20-digit value and the failure only
+    # surfaced later, as a bare `sleep` usage error with exit 1 -- a
+    # non-contract code, disconnected from the variable that caused it (measured
+    # 2026-10-17 with SSHP_RECONNECT_DELAY=2147483648).  Digits-only stays:
+    # `+5` and ` 5` are still refused.
+    is_nonnegative_integer "$1" || return 1
+    bounded_value=${1#"${1%%[!0]*}"}
+    [ -n "$bounded_value" ] || bounded_value=0
+    [ "${#bounded_value}" -le 10 ] || return 1
+    [ "${#bounded_value}" -lt 10 ] && return 0
+    [ "$bounded_value" -le 2147483647 ]
+}
+
+runtime_path_is_safe() {
+    runtime_guard_path=$1
+    case "$runtime_guard_path" in
+        '') return 1 ;;
+    esac
+    case "/$runtime_guard_path/" in
+        */../*) return 1 ;;
+    esac
+
+    runtime_guard_probe='.'
+    runtime_guard_remaining=$runtime_guard_path
+    case "$runtime_guard_remaining" in
+        /*)
+            runtime_guard_probe=/
+            runtime_guard_remaining=${runtime_guard_remaining#/}
+            ;;
+    esac
+
+    while [ -n "$runtime_guard_remaining" ]; do
+        case "$runtime_guard_remaining" in
+            */*)
+                runtime_guard_component=${runtime_guard_remaining%%/*}
+                runtime_guard_remaining=${runtime_guard_remaining#*/}
+                ;;
+            *)
+                runtime_guard_component=$runtime_guard_remaining
+                runtime_guard_remaining=''
+                ;;
+        esac
+        [ -n "$runtime_guard_component" ] || continue
+        [ "$runtime_guard_component" = . ] && continue
+        if [ "$runtime_guard_probe" = / ]; then
+            runtime_guard_probe=/$runtime_guard_component
+        else
+            runtime_guard_probe=$runtime_guard_probe/$runtime_guard_component
+        fi
+        [ ! -L "$runtime_guard_probe" ] || return 1
+    done
+
+    [ -d "$runtime_guard_path" ] && [ ! -L "$runtime_guard_path" ]
+}
+
+runtime_file_is_safe() {
+    runtime_file_path=$1
+    runtime_file_parent=${runtime_file_path%/*}
+    runtime_file_name=${runtime_file_path##*/}
+    [ -n "$runtime_file_name" ] || return 1
+    [ "$runtime_file_parent" != "$runtime_file_path" ] || runtime_file_parent=.
+    runtime_path_is_safe "$runtime_file_parent" || return 1
+    [ ! -L "$runtime_file_path" ] || return 1
+    if [ -e "$runtime_file_path" ] && [ ! -f "$runtime_file_path" ]; then
+        return 1
+    fi
+    return 0
+}
+
+require_runtime_file() {
+    runtime_file_is_safe "$1" || fail "unsafe SSH runtime file: $1"
+}
+
+require_existing_runtime_file() {
+    if runtime_file_is_safe "$1" && [ -f "$1" ]; then
+        return 0
+    fi
+    printf '%s: unsafe SSH runtime file: %s\n' "$program" "$1" >&2
+    return 2
+}
+
+remove_runtime_file() {
+    if runtime_file_is_safe "$1"; then
+        if ! rm -f -- "$1"; then
+            printf '%s\n' "$program: failed to remove SSH runtime file: $1" >&2
+            return 1
+        fi
+        if [ -e "$1" ] || [ -L "$1" ]; then
+            printf '%s\n' "$program: SSH runtime file remained after cleanup: $1" >&2
+            return 1
+        fi
+        return 0
+    fi
+    printf '%s\n' "$program: refusing to remove an unsafe SSH runtime file: $1" >&2
+    return 2
+}
+
+runtime_fifo_is_safe() {
+    runtime_fifo_path=$1
+    runtime_fifo_parent=${runtime_fifo_path%/*}
+    runtime_fifo_name=${runtime_fifo_path##*/}
+    [ -n "$runtime_fifo_name" ] || return 1
+    [ "$runtime_fifo_parent" != "$runtime_fifo_path" ] || runtime_fifo_parent=.
+    runtime_path_is_safe "$runtime_fifo_parent" || return 1
+    [ ! -L "$runtime_fifo_path" ] || return 1
+    if [ -e "$runtime_fifo_path" ] && [ ! -p "$runtime_fifo_path" ]; then
+        return 1
+    fi
+    return 0
+}
+
+require_runtime_fifo() {
+    runtime_fifo_is_safe "$1" || fail "unsafe SSH runtime FIFO: $1"
+}
+
+remove_runtime_fifo() {
+    if runtime_fifo_is_safe "$1"; then
+        if ! rm -f -- "$1"; then
+            printf '%s\n' "$program: failed to remove SSH runtime FIFO: $1" >&2
+            return 1
+        fi
+        if [ -e "$1" ] || [ -L "$1" ]; then
+            printf '%s\n' "$program: SSH runtime FIFO remained after cleanup: $1" >&2
+            return 1
+        fi
+        return 0
+    fi
+    printf '%s\n' "$program: refusing to remove an unsafe SSH runtime FIFO: $1" >&2
+    return 2
+}
+
+remove_runtime_directory() {
+    runtime_remove_directory=$1
+
+    [ -n "$runtime_remove_directory" ] || return 0
+    runtime_remove_parent=${runtime_remove_directory%/*}
+    runtime_remove_name=${runtime_remove_directory##*/}
+    [ -n "$runtime_remove_name" ] || {
+        printf '%s\n' "$program: refusing to remove an unsafe SSH runtime directory: $runtime_remove_directory" >&2
+        return 2
+    }
+    [ "$runtime_remove_parent" != "$runtime_remove_directory" ] || runtime_remove_parent=.
+    if ! runtime_path_is_safe "$runtime_remove_parent"; then
+        printf '%s\n' "$program: refusing to remove an unsafe SSH runtime directory: $runtime_remove_directory" >&2
+        return 2
+    fi
+    if [ ! -e "$runtime_remove_directory" ] && [ ! -L "$runtime_remove_directory" ]; then
+        return 0
+    fi
+    if ! runtime_path_is_safe "$runtime_remove_directory"; then
+        printf '%s\n' "$program: refusing to remove an unsafe SSH runtime directory: $runtime_remove_directory" >&2
+        return 2
+    fi
+    if ! rm -rf -- "$runtime_remove_directory"; then
+        printf '%s\n' "$program: failed to remove SSH runtime directory: $runtime_remove_directory" >&2
+        return 2
+    fi
+    if [ -e "$runtime_remove_directory" ] || [ -L "$runtime_remove_directory" ]; then
+        printf '%s\n' "$program: SSH runtime directory remained after cleanup: $runtime_remove_directory" >&2
+        return 2
+    fi
+}
+
+ssh_transport_error() {
+    ssh_log_file=$1
+
+    if ! runtime_file_is_safe "$ssh_log_file"; then
+        printf '%s: refusing to inspect an unsafe SSH runtime file: %s\n' "$program" "$ssh_log_file" >&2
+        return 1
+    fi
+    [ -s "$ssh_log_file" ] || return 1
+    require_existing_runtime_file "$ssh_log_file" || return $?
+    # No pipe into a quiet grep; see the twin (client/unix/agentq
+    # ssh_transport_error).  Here an inverted verdict would decide whether a
+    # dead transport is retried at all.  grep reads ssh's own `-E` file
+    # directly: it is written by the local OpenSSH (LF), and a here-string is
+    # not available under this file's #!/bin/sh on dash.
+    transport_matches=$(LC_ALL=C tr -d '\r' < "$ssh_log_file" | LC_ALL=C grep -E -c \
+        '^(ssh: connect to host [^[:space:]]+ port [0123456789]+: (Connection (refused|timed out|reset by peer|aborted)|Operation timed out|No route to host|Network is unreachable|Host is down)|Connection reset by [^[:space:]]+ port [0123456789]+\.?|Connection to [^[:space:]]+ closed by remote host\.?|Connection timed out during banner exchange|banner exchange: Connection to [^[:space:]]+ port [0123456789]+: (Connection (timed out|reset by peer)|No route to host|Network is unreachable|Host is down)|kex_exchange_identification: (read: )?(Connection (reset by peer|timed out|refused)|No route to host|Network is unreachable|Host is down)|client_loop: .* (Broken pipe|Connection reset by peer)|packet_write_wait: Connection to [^:]+: Broken pipe|Write failed: Broken pipe|Read from remote host [^:]+: Connection reset by peer|Timeout, server [^[:space:]]+ not responding\.|sshp: interactive SSH transport lost; child (terminated by [[:alnum:]_-]+|state unavailable after interact)|sshp: interactive SSH session ended unexpectedly: .*)$') || transport_matches=0
+    [ "${transport_matches:-0}" -gt 0 ]
+}
+
+write_ssh_diagnostic_metadata() {
+    ssh_metadata_file=$1
+    require_existing_runtime_file "$ssh_metadata_file" || return $?
+    require_existing_runtime_file "$ssh_metadata_file" || return $?
+    ssh_metadata_bytes=$(wc -c < "$ssh_metadata_file") && ssh_metadata_bytes=$(printf '%s' "$ssh_metadata_bytes" | tr -d '[:space:]') || return 1
+    case "$ssh_metadata_bytes" in
+        ''|*[!0123456789]*) return 1 ;;
+    esac
+    if ssh_transport_error "$ssh_metadata_file"; then
+        ssh_metadata_class=transport
+    else
+        require_existing_runtime_file "$ssh_metadata_file" || return $?
+        # `grep -c` + arithmetic, not `grep -q`: a quiet grep under pipefail
+        # would read a FOUND match as absent and drop the authentication hint.
+        # The `tr -d '\r'` is required (see ssh_transport_error).
+        auth_matches=$(LC_ALL=C tr -d '\r' < "$ssh_metadata_file" | LC_ALL=C grep -E -c \
+            '^([^:]*: )?(Permission denied|Host key verification failed|Could not resolve hostname|No supported authentication methods available)') || auth_matches=0
+        if [ "${auth_matches:-0}" -gt 0 ]; then
+            ssh_metadata_class=authentication
+        else
+            ssh_metadata_class=ssh
+        fi
+    fi
+    printf '%s: SSH diagnostic omitted for safety (class=%s, %s bytes)\n' \
+        "$program" "$ssh_metadata_class" "$ssh_metadata_bytes" >&2
+}
+
+cleanup_ssh_runtime() {
+    if [ -n "$windows_input_pid" ]; then
+        kill "$windows_input_pid" 2>/dev/null || true
+        wait "$windows_input_pid" 2>/dev/null || true
+        windows_input_pid=''
+    fi
+    if [ -n "$ssh_runtime_directory" ] &&
+        { [ -d "$ssh_runtime_directory" ] || [ -L "$ssh_runtime_directory" ]; }; then
+        remove_runtime_directory "$ssh_runtime_directory" || true
+    fi
+}
+
+initialize_ssh_runtime() {
+    umask 077
+    runtime_parent_directory=$(unset CDPATH; cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || fail 'cannot resolve the temporary directory'
+    runtime_path_is_safe "$runtime_parent_directory" || fail 'temporary directory is not a safe directory'
+    ssh_runtime_directory=$(mktemp -d "$runtime_parent_directory/sshp.XXXXXX") || fail 'cannot create a private runtime directory'
+    runtime_path_is_safe "$ssh_runtime_directory" || fail 'created runtime directory is not safe'
+}
+
+run_ssh_logged() {
+    ssh_log_file=$1
+    shift
+    ssh_message_file="${ssh_log_file}.message"
+
+    require_runtime_file "$ssh_log_file"
+    require_runtime_file "$ssh_message_file"
+    remove_runtime_file "$ssh_log_file" || fail 'cannot clear SSH diagnostic log'
+    remove_runtime_file "$ssh_message_file" || fail 'cannot clear SSH diagnostic message'
+    require_runtime_file "$ssh_log_file"
+    require_runtime_file "$ssh_message_file"
+    if "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 2> "$ssh_message_file"; then
+        ssh_status=0
+    else
+        ssh_status=$?
+    fi
+
+    require_runtime_file "$ssh_log_file"
+    require_runtime_file "$ssh_message_file"
+    if [ -s "$ssh_message_file" ]; then
+        require_existing_runtime_file "$ssh_message_file" || return $?
+        cat "$ssh_message_file" >> "$ssh_log_file" || printf '%s\n' "$program: failed to collect SSH diagnostics." >&2
+    fi
+    if [ -s "$ssh_log_file" ]; then
+        write_ssh_diagnostic_metadata "$ssh_log_file"
+    fi
+    return "$ssh_status"
+}
+
+# Dependency probes and installers are non-interactive and should never let
+# remote stdout grow an unbounded shell variable. Interactive sessions keep
+# using run_ssh_logged directly so their terminal stream remains untouched.
+write_bounded_noninteractive_output() {
+    sshp_bounded_output_file=$1
+    require_existing_runtime_file "$sshp_bounded_output_file" || return $?
+    sshp_bounded_output_bytes=$(wc -c < "$sshp_bounded_output_file") || return 2
+    sshp_bounded_output_bytes=$(printf '%s' "$sshp_bounded_output_bytes" | tr -d '[:space:]')
+    case "$sshp_bounded_output_bytes" in
+        ''|*[!0123456789]*) return 2 ;;
+    esac
+    require_existing_runtime_file "$sshp_bounded_output_file" || return $?
+    sshp_bounded_output_max=${sshp_noninteractive_output_limit:-65536}
+    case "$sshp_bounded_output_max" in
+        ''|*[!0123456789]*) return 2 ;;
+    esac
+
+    if [ "$sshp_bounded_output_bytes" -gt "$sshp_bounded_output_max" ]; then
+        dd if="$sshp_bounded_output_file" bs=1 count="$sshp_bounded_output_max" 2>/dev/null || return 2
+        printf '\n[sshp stdout truncated after %s bytes]\n' "$sshp_bounded_output_max"
+    else
+        cat "$sshp_bounded_output_file"
+    fi
+}
+
+run_ssh_logged_bounded() {
+    sshp_bounded_log_file=$1
+    shift
+    sshp_bounded_output_file=$(mktemp "$ssh_runtime_directory/sshp-output.XXXXXX") || fail 'cannot create a temporary SSH output file'
+    require_runtime_file "$sshp_bounded_output_file"
+
+    if run_ssh_logged "$sshp_bounded_log_file" "$@" > "$sshp_bounded_output_file"; then
+        sshp_bounded_ssh_status=0
+    else
+        sshp_bounded_ssh_status=$?
+    fi
+    require_runtime_file "$sshp_bounded_output_file"
+
+    if write_bounded_noninteractive_output "$sshp_bounded_output_file"; then
+        sshp_bounded_output_status=0
+    else
+        sshp_bounded_output_status=$?
+    fi
+    if remove_runtime_file "$sshp_bounded_output_file"; then
+        sshp_bounded_cleanup_status=0
+    else
+        sshp_bounded_cleanup_status=$?
+    fi
+    sshp_bounded_output_file=''
+
+    if [ "$sshp_bounded_ssh_status" -eq 0 ] && [ "$sshp_bounded_output_status" -ne 0 ]; then
+        sshp_bounded_ssh_status=$sshp_bounded_output_status
+    fi
+    if [ "$sshp_bounded_ssh_status" -eq 0 ] && [ "$sshp_bounded_cleanup_status" -ne 0 ]; then
+        sshp_bounded_ssh_status=2
+    fi
+    return "$sshp_bounded_ssh_status"
+}
+
+check_only=false
+# The token is folded to lower case before matching, never the host: the
+# Windows twin's `-eq` is case-INSENSITIVE by language rule, so `--CHECK`,
+# `-H` and `--HELP` were accepted there and refused here (measured 2026-10-21;
+# same class as AGENTQ_REMOTE_PLATFORM, and the same fix -- normalise the
+# value rather than widen every pattern).  A hostname is passed through
+# untouched, and folding happens only for these two flag positions.
+sshp_first_token=$(printf '%s' "${1:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+case "$sshp_first_token" in
+    --check)
+        check_only=true
+        shift
+        # Help is recognised on the first token AFTER the optional --check,
+        # exactly like the Windows twin (`$arguments[0]` after the shift) and
+        # like this side's own `-h extra` case below (help wins over the extra
+        # token).  Without this inner case, `sshp --check --help` fell through
+        # to host validation and was refused with "must not be empty or begin
+        # with a hyphen" (exit 2) while `sshp.ps1 --check --help` printed
+        # usage and exited 0 -- measured 2026-10-17, the same input accepted
+        # by one client and rejected by the other.  smoke/19 pins both forms.
+        sshp_second_token=$(printf '%s' "${1:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        case "$sshp_second_token" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+        esac
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || {
+    usage >&2
+    exit 2
+}
+
+host=$1
+session=${2:-ghostty}
+
+case "$host" in
+    ''|-*)
+        fail 'SSH host must not be empty or begin with a hyphen'
+        ;;
+esac
+
+# ANY ASCII whitespace anywhere in the name is refused: a name ssh would have to
+# quote its way through is not a name at all.  The set is ASCII
+# BYTES, not `[[:space:]]`: that class follows the caller's locale, so a host
+# containing NBSP (U+00A0) was accepted under LC_ALL=C and refused under a
+# UTF-8 locale (measured 2026-11-19: C went on to ssh, en_US.UTF-8 refused
+# with exit 2) -- the same locale-dependent answer the main client removed from
+# its workdir check in 2026-11-09.  `tr -d` with an explicit byte list gives
+# every locale the same verdict, so the test is "did stripping change it?".
+host_without_spaces=$(printf '%s' "$host" | LC_ALL=C tr -d ' \t\n\r\f\v')
+if [ "$host_without_spaces" != "$host" ]; then
+    fail 'SSH host must not contain whitespace'
+fi
+
+# Split the way the Windows twin splits: charset first, leading hyphen second,
+# each with the message that actually describes it.  The single lumped pattern
+# used to report "must contain only letters, numbers, dots, underscores, or
+# hyphens" for `-s` -- a name that satisfies exactly that charset -- while the
+# twin said "must not begin with a hyphen" (measured 2026-10-28).  The empty
+# alternative stays in the charset branch to mirror the twin's `+` quantifier;
+# it is unreachable here because ${2:-ghostty} substitutes for an empty name.
+# The set is spelled out instead of written `A-Za-z`: a bracket RANGE is
+# collation-dependent, and under bash with a locale that has a collation order
+# (macOS defaults to en_US.UTF-8) `A-Z` also contains the accented Latin
+# letters.  Measured 2026-11-06: `café` passed the range form under this
+# host's /bin/sh (bash 3.2) and went on to the probe, while the Windows twin
+# refused it with exit 2; dash, zsh and bash under any C locale refused it.
+# An explicit list is matched byte for byte in every shell and locale
+# (measured: sh/bash/dash/zsh x C/en_US.UTF-8).  Do not "simplify" it back.
+case "$session" in
+    ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-]*)
+        fail 'session name must contain only letters, numbers, dots, underscores, or hyphens'
+        ;;
+    -*)
+        fail 'session name must not begin with a hyphen'
+        ;;
+esac
+
+# The bound is the command-line budget, the same one the resolved Zellij path
+# already has: the name is embedded in a `powershell.exe ... -EncodedCommand`
+# command line that sshd TRUNCATES past the DefaultShell limit.  It sits AFTER
+# the charset guard on purpose -- that guard has already restricted the name to
+# ASCII, which is what makes `${#session}` here the same number the twin's
+# `String.Length` counts (bytes, code points and UTF-16 code units coincide
+# only for ASCII; with a looser charset this would need the UTF-16 conversion
+# the path uses, and smoke/19 pins the path's unit for exactly that reason).
+if [ "${#session}" -gt "$session_name_limit" ]; then
+    fail "session name must be at most $session_name_limit characters"
+fi
+
+resolve_ssh_binary
+is_bounded_nonnegative_integer "$reconnect_delay" || fail 'SSHP_RECONNECT_DELAY must be a non-negative integer'
+# Bind BOTH traps BEFORE initialize_ssh_runtime creates the private runtime
+# directory.  If the signal traps are set only after runtime creation, a signal
+# landing in the microsecond window between the two leaves the just-made
+# directory (and its -E ssh diagnostic log) unreclaimed: on dash a fatal signal
+# with no handler does NOT run the EXIT trap (measured 2026-10-12:
+# `dash -c 'c(){ :;}; trap c EXIT; kill -INT $$'` exits 130 with no cleanup;
+# bash and ksh do clean up), so on Debian/Ubuntu, where /bin/sh is dash, the
+# directory would leak.  cleanup_ssh_runtime tolerates being called before
+# creation: ssh_runtime_directory and windows_input_pid are pre-set to '' at the
+# top of the file, and the function no-ops on empty values.
+#
+# The `|| true` on the signal trap mirrors the client's own hardened form.
+# `cleanup_ssh_runtime` is total today (every step is `|| true`-guarded), so a
+# bare `; exit 130` would not currently mis-fire -- but relying on that accident
+# means the next edit to the cleanup body could silently swallow the 130 under
+# `set -e`, turning an interrupted session into "failed".  Make 130 authoritative
+# here too rather than depend on the function staying total.
+#
+# The EXIT slot is hardened the same way (measured 2026-10-13 on bash and dash):
+# if the cleanup ever stops being total, a bare trap body under `set -e` would
+# replace the session's exit code with the cleanup's -- the same accident the
+# signal slot refuses to depend on.
+trap 'cleanup_ssh_runtime || true' EXIT
+trap 'cleanup_ssh_runtime || true; exit 130' HUP INT TERM
+initialize_ssh_runtime
+
+# shellcheck disable=SC2016
+remote_probe_command='
+set -eu
+platform=$(uname -s 2>/dev/null || printf "%s" unknown)
+
+case "$platform" in
+    MINGW*|MSYS*|CYGWIN*)
+        # Let native PowerShell decide Windows dependencies and executable paths.
+        printf "%s\n" "__SSHP_WINDOWS_SHELL__:$platform"
+        exit 43
+        ;;
+esac
+
+# Readiness is decided before any platform question: the session command needs
+# only one multiplexer, so a host that has one can run it whatever uname -s
+# reports.  A platform allow-list here refused a FreeBSD host that HAD tmux and
+# told the user to install it (measured 2026-10-28: 127 here, READY on the
+# Windows twin for the same target).
+if command -v tmux >/dev/null 2>&1 ||
+    command -v screen >/dev/null 2>&1 ||
+    command -v zellij >/dev/null 2>&1; then
+    printf "%s\n" "__SSHP_READY__:$platform"
+    exit 0
+fi
+
+# This candidate list is FLAT and must stay equal to the list the install
+# command below tries, in the same order: a platform-scoped list here refused
+# (127) an install that the very same client would have performed (measured
+# 2026-10-28: Linux with only Homebrew).
+installer=
+installer_label=
+if command -v apt-get >/dev/null 2>&1; then installer=apt; installer_label=apt
+elif command -v dnf >/dev/null 2>&1; then installer=dnf; installer_label=dnf
+elif command -v yum >/dev/null 2>&1; then installer=yum; installer_label=yum
+elif command -v pacman >/dev/null 2>&1; then installer=pacman; installer_label=pacman
+elif command -v zypper >/dev/null 2>&1; then installer=zypper; installer_label=zypper
+elif command -v apk >/dev/null 2>&1; then installer=apk; installer_label=apk
+elif command -v brew >/dev/null 2>&1; then installer=brew; installer_label=Homebrew
+elif command -v port >/dev/null 2>&1; then installer=port; installer_label=MacPorts
+fi
+
+if [ -z "$installer" ]; then
+    printf "%s\n" "sshp: no supported package manager found for $platform; install tmux, GNU screen, or Zellij manually." >&2
+    printf "%s\n" "__SSHP_INSTALL_UNAVAILABLE__:$platform"
+    exit 127
+fi
+printf "%s\n" "sshp: a persistent session tool is missing; installer candidate: $installer_label." >&2
+printf "%s\n" "__SSHP_INSTALL_REQUIRED__:$platform"
+exit 42
+'
+
+# shellcheck disable=SC2016
+remote_install_command='
+set -eu
+if command -v tmux >/dev/null 2>&1 ||
+    command -v screen >/dev/null 2>&1 ||
+    command -v zellij >/dev/null 2>&1; then
+    exit 0
+fi
+
+run_as_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        printf "%s\n" "sshp: $1 requires root privileges, but sudo is unavailable." >&2
+        exit 127
+    fi
+}
+
+# This list is FLAT and must stay equal to the probe candidate list above: a
+# platform-scoped list here would refuse an install the probe just offered.
+if command -v apt-get >/dev/null 2>&1; then
+    run_as_root apt-get update
+    run_as_root apt-get install -y tmux
+elif command -v dnf >/dev/null 2>&1; then
+    run_as_root dnf install -y tmux
+elif command -v yum >/dev/null 2>&1; then
+    run_as_root yum install -y tmux
+elif command -v pacman >/dev/null 2>&1; then
+    run_as_root pacman -S --needed --noconfirm tmux
+elif command -v zypper >/dev/null 2>&1; then
+    run_as_root zypper --non-interactive install tmux
+elif command -v apk >/dev/null 2>&1; then
+    run_as_root apk add tmux
+elif command -v brew >/dev/null 2>&1; then
+    brew install tmux
+elif command -v port >/dev/null 2>&1; then
+    run_as_root port install tmux
+else
+    printf "%s\n" "sshp: no supported package manager found; install tmux, GNU screen, or Zellij manually." >&2
+    exit 127
+fi
+
+printf "%s\n" "sshp: dependency installation finished; rechecking in a fresh SSH session." >&2
+'
+
+# shellcheck disable=SC2016
+windows_common_script='
+function Resolve-RemoteApplication {
+    param(
+        [string[]]$CommandNames,
+        [string[]]$Candidates
+    )
+
+    foreach ($commandName in $CommandNames) {
+        $command = Get-Command $commandName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $command) {
+            continue
+        }
+        $commandPath = $command.Source
+        if ([string]::IsNullOrWhiteSpace($commandPath)) {
+            $commandPath = $command.Path
+        }
+        if ([string]::IsNullOrWhiteSpace($commandPath)) {
+            continue
+        }
+        $commandItem = Get-Item -LiteralPath $commandPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $commandItem) {
+            continue
+        }
+        if (!(Test-NonReparseWindowsApplicationPath -Path $commandPath)) {
+            throw "Remote application path is unsafe: $commandPath"
+        }
+        if (!$commandItem.PSIsContainer) {
+            return [System.IO.Path]::GetFullPath($commandPath)
+        }
+    }
+    foreach ($candidate in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) {
+            continue
+        }
+        $candidateItem = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        if ($null -eq $candidateItem) {
+            continue
+        }
+        if (!(Test-NonReparseWindowsApplicationPath -Path $candidate)) {
+            throw "Remote application path is unsafe: $candidate"
+        }
+        if (!$candidateItem.PSIsContainer) {
+            return [System.IO.Path]::GetFullPath($candidate)
+        }
+    }
+    return $null
+}
+
+function Test-NonReparseWindowsApplicationPath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item -or $item.PSIsContainer -or
+            (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            return $false
+        }
+        $parent = [System.IO.Directory]::GetParent($fullPath)
+        if ($null -eq $parent) {
+            return $false
+        }
+        while ($null -ne $parent) {
+            $parentItem = Get-Item -LiteralPath $parent.FullName -Force -ErrorAction SilentlyContinue
+            if ($null -eq $parentItem -or !$parentItem.PSIsContainer -or
+                (($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                return $false
+            }
+            $parent = $parent.Parent
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-NonReparseWindowsProfilePath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if (!$item.PSIsContainer -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        return $false
+    }
+
+    $parent = [System.IO.Directory]::GetParent($fullPath)
+    while ($null -ne $parent) {
+        $parentItem = Get-Item -LiteralPath $parent.FullName -Force -ErrorAction SilentlyContinue
+        if ($null -eq $parentItem -or !$parentItem.PSIsContainer -or
+            (($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            return $false
+        }
+        $parent = $parent.Parent
+    }
+    return $true
+}
+
+function Resolve-RemoteUserEnvironment {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if (($null -eq $identity) -or ($null -eq $identity.User)) {
+        throw "Windows user SID is unavailable"
+    }
+    $accountName = $identity.Name
+    $profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($identity.User.Value)"
+    $userProfile = (Get-ItemProperty -LiteralPath $profileKey -Name ProfileImagePath -ErrorAction Stop).ProfileImagePath
+    $userProfile = [Environment]::ExpandEnvironmentVariables([string]$userProfile)
+    $profileItem = if ([string]::IsNullOrWhiteSpace($userProfile)) {
+        $null
+    } else {
+        Get-Item -LiteralPath $userProfile -Force -ErrorAction SilentlyContinue
+    }
+    if ([string]::IsNullOrWhiteSpace($userProfile) -or ($null -eq $profileItem) -or !$profileItem.PSIsContainer) {
+        throw "Windows user profile is unavailable for $($identity.Name)"
+    }
+    if (!(Test-NonReparseWindowsProfilePath -Path $userProfile)) {
+        throw "Windows user profile path is not a regular non-reparse directory: $userProfile"
+    }
+    $acl = Get-Acl -LiteralPath $userProfile -ErrorAction Stop
+    $hasUserAccess = @($acl.Access | Where-Object {
+        $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+        (($_.IdentityReference.Value -eq $accountName) -or ($_.IdentityReference.Value -eq $identity.User.Value)) -and
+        (($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) -ne 0)
+    }).Count -gt 0
+    if (!$hasUserAccess) {
+        throw "Windows user profile is not writable by $accountName"
+    }
+    return [pscustomobject]@{
+        Profile = [System.IO.Path]::GetFullPath($userProfile)
+        LocalAppData = Join-Path $userProfile "AppData\Local"
+    }
+}
+
+$remoteUserEnvironment = Resolve-RemoteUserEnvironment
+
+function Resolve-RemoteZellij {
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (![string]::IsNullOrWhiteSpace($remoteUserEnvironment.LocalAppData)) {
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.LocalAppData "Microsoft\WinGet\Links\zellij.exe"))
+        $packageRoot = Join-Path $remoteUserEnvironment.LocalAppData "Microsoft\WinGet\Packages"
+        foreach ($package in @(Get-ChildItem -LiteralPath $packageRoot -Directory -Filter "Zellij.Zellij_*" -ErrorAction SilentlyContinue)) {
+            [void]$candidates.Add((Join-Path $package.FullName "zellij.exe"))
+        }
+    }
+    if (![string]::IsNullOrWhiteSpace($remoteUserEnvironment.Profile)) {
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.Profile "scoop\shims\zellij.exe"))
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.Profile "scoop\apps\zellij\current\zellij.exe"))
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.Profile ".cargo\bin\zellij.exe"))
+    }
+    if (![string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        [void]$candidates.Add((Join-Path $env:ProgramData "chocolatey\bin\zellij.exe"))
+    }
+    return Resolve-RemoteApplication -CommandNames @("zellij.exe") -Candidates $candidates.ToArray()
+}
+
+function Resolve-RemoteInstaller {
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (![string]::IsNullOrWhiteSpace($remoteUserEnvironment.LocalAppData)) {
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.LocalAppData "Microsoft\WindowsApps\winget.exe"))
+    }
+    $winget = Resolve-RemoteApplication -CommandNames @("winget.exe") -Candidates $candidates.ToArray()
+    if ($null -ne $winget) {
+        return [pscustomobject]@{ Kind = "winget"; Path = $winget }
+    }
+
+    $candidates.Clear()
+    if (![string]::IsNullOrWhiteSpace($remoteUserEnvironment.Profile)) {
+        [void]$candidates.Add((Join-Path $remoteUserEnvironment.Profile "scoop\shims\scoop.cmd"))
+    }
+    $scoop = Resolve-RemoteApplication -CommandNames @("scoop.cmd", "scoop.exe") -Candidates $candidates.ToArray()
+    if ($null -ne $scoop) {
+        return [pscustomobject]@{ Kind = "scoop"; Path = $scoop }
+    }
+
+    $candidates.Clear()
+    if (![string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        [void]$candidates.Add((Join-Path $env:ProgramData "chocolatey\bin\choco.exe"))
+    }
+    $choco = Resolve-RemoteApplication -CommandNames @("choco.exe") -Candidates $candidates.ToArray()
+    if ($null -ne $choco) {
+        return [pscustomobject]@{ Kind = "choco"; Path = $choco }
+    }
+    return $null
+}
+'
+
+# shellcheck disable=SC2016
+windows_probe_script=$windows_common_script'
+$ErrorActionPreference = "Stop"
+$zellij = Resolve-RemoteZellij
+if ($null -ne $zellij) {
+    [Console]::Out.Write("__SSHP_READY__:Windows")
+    [Console]::Out.Write("`n__SSHP_ZELLIJ__:" + $zellij)
+    exit 0
+}
+$installer = Resolve-RemoteInstaller
+if ($null -ne $installer) {
+    [Console]::Error.WriteLine("sshp: native Zellij is missing; a supported Windows installer is available.")
+    [Console]::Out.Write("__SSHP_INSTALL_REQUIRED__:Windows")
+    exit 42
+}
+[Console]::Error.WriteLine("sshp: native Zellij is missing and no supported Windows installer was found.")
+[Console]::Out.Write("__SSHP_INSTALL_UNAVAILABLE__:Windows")
+exit 127
+'
+
+# shellcheck disable=SC2016
+windows_install_script=$windows_common_script'
+$ErrorActionPreference = "Stop"
+$zellij = Resolve-RemoteZellij
+if ($null -ne $zellij) {
+    exit 0
+}
+$installer = Resolve-RemoteInstaller
+if ($null -eq $installer) {
+    [Console]::Error.WriteLine("sshp: no supported Windows installer found for Zellij.")
+    exit 127
+}
+switch ($installer.Kind) {
+    "winget" {
+        & $installer.Path install --id Zellij.Zellij --exact --accept-source-agreements --accept-package-agreements --disable-interactivity
+    }
+    "scoop" {
+        & $installer.Path install zellij
+    }
+    "choco" {
+        & $installer.Path install zellij --yes --no-progress
+    }
+    default {
+        [Console]::Error.WriteLine("sshp: unsupported Windows installer: $($installer.Kind)")
+        exit 127
+    }
+}
+# NOT $lastExitCode: PowerShell identifiers are case-insensitive, so that name
+# IS the automatic $LASTEXITCODE; at script scope the assignment replaces the
+# integer with a PSVariable and the .Value read throws (measured 2026-10-18).
+# The payload carries no Set-StrictMode, so an unset variable is $null rather
+# than a throw -- and `exit $null` is exit 0, i.e. a FAILED install reported as
+# success.  A CreateProcess failure (AV or a policy blocking the binary) is a
+# non-terminating error that never sets the variable (measured 2026-10-17), so
+# the fail-closed branch is reachable, not decorative.
+$installerProbe = Get-Variable -Name LASTEXITCODE -ErrorAction SilentlyContinue
+if ($null -eq $installerProbe) {
+    exit 1
+}
+exit ([int]$installerProbe.Value)
+'
+
+windows_remote_command() {
+    printf '%s\n' 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -'
+}
+
+run_windows_remote_command() {
+    windows_diagnostic_file=$1
+    windows_interactive=$2
+    windows_script=$3
+    windows_command=$(windows_remote_command "$windows_script")
+
+    case "$windows_interactive" in
+        true) terminal_option=-tt ;;
+        false) terminal_option=-T ;;
+        *) fail "internal error: invalid Windows interactive state: $windows_interactive" ;;
+    esac
+
+    windows_script_file=$(mktemp "$ssh_runtime_directory/windows-powershell.XXXXXX") || fail 'cannot create a temporary Windows PowerShell script'
+    require_runtime_file "$windows_script_file"
+    # shellcheck disable=SC2016
+    # Trailing BLANK line, i.e. two newlines: `-Command -` reads stdin in
+    # interactive mode, where a pending block runs only when a blank line
+    # terminates it and is DISCARDED SILENTLY at EOF.  The Windows twin appends
+    # "`n`n" for exactly this reason (sshp.ps1 Get-WindowsProbeCommand); this
+    # side wrote a single terminating newline, so the last statement of every
+    # probe/install script was dropped without an error.  Measured 2026-10-21
+    # by comparing the two implementations.
+    if ! printf '%s\n%s\n%s\n\n' \
+        '$ProgressPreference = "SilentlyContinue"' \
+        '$env:MSYS_NO_PATHCONV = "1"' \
+        "$windows_script" > "$windows_script_file"; then
+        remove_runtime_file "$windows_script_file" || true
+        fail 'cannot prepare the Windows PowerShell script'
+    fi
+    require_runtime_file "$windows_script_file"
+
+    if [ "$windows_interactive" = true ]; then
+        # Feed the script before terminal input, then stop the feeder on disconnect.
+        windows_input_pipe="$ssh_runtime_directory/windows-input"
+        command -v mkfifo >/dev/null 2>&1 || {
+            remove_runtime_file "$windows_script_file" || true
+            fail 'mkfifo is required for interactive Windows sessions'
+        }
+        runtime_fifo_is_safe "$windows_input_pipe" || {
+            remove_runtime_file "$windows_script_file" || true
+            fail 'cannot use an unsafe Windows session input pipe'
+        }
+        mkfifo "$windows_input_pipe" || {
+            remove_runtime_file "$windows_script_file" || true
+            fail 'cannot create the Windows session input pipe'
+        }
+        require_runtime_file "$windows_script_file"
+        require_runtime_fifo "$windows_input_pipe"
+        cat "$windows_script_file" - > "$windows_input_pipe" &
+        windows_input_pid=$!
+        require_runtime_fifo "$windows_input_pipe"
+        if run_ssh_logged "$windows_diagnostic_file" \
+            "$terminal_option" \
+            -o ConnectTimeout=10 \
+            -o ServerAliveInterval=10 \
+            -o ServerAliveCountMax=6 \
+            -o TCPKeepAlive=yes \
+            -- "$host" "$windows_command" < "$windows_input_pipe"; then
+            windows_status=0
+        else
+            windows_status=$?
+        fi
+        kill "$windows_input_pid" 2>/dev/null || true
+        wait "$windows_input_pid" 2>/dev/null || true
+        windows_input_pid=''
+        remove_runtime_fifo "$windows_input_pipe" || true
+        remove_runtime_file "$windows_script_file" || true
+    else
+        require_runtime_file "$windows_script_file"
+        if run_ssh_logged_bounded "$windows_diagnostic_file" \
+                "$terminal_option" \
+                -o ConnectTimeout=10 \
+                -o ServerAliveInterval=10 \
+                -o ServerAliveCountMax=6 \
+                -o TCPKeepAlive=yes \
+                -- "$host" "$windows_command" < "$windows_script_file"; then
+            windows_status=0
+        else
+            windows_status=$?
+        fi
+        remove_runtime_file "$windows_script_file" || true
+    fi
+    return "$windows_status"
+}
+
+run_windows_interactive_session_with_expect() {
+    windows_diagnostic_file=$1
+    expect_binary=$(command -v expect 2>/dev/null || true)
+    [ -n "$expect_binary" ] || return 127
+    require_runtime_file "$windows_diagnostic_file"
+    remove_runtime_file "$windows_diagnostic_file" || fail 'cannot prepare the Windows session diagnostic file'
+    windows_transcript_file="$windows_diagnostic_file.transcript"
+    require_runtime_file "$windows_transcript_file"
+    remove_runtime_file "$windows_transcript_file" || fail 'cannot prepare the Windows session transcript file'
+    require_runtime_file "$windows_diagnostic_file"
+    require_runtime_file "$windows_transcript_file"
+
+    # shellcheck disable=SC2016
+    if SSHP_EXPECT_HOST="$host" \
+        SSHP_EXPECT_COMMAND="$windows_session_command" \
+        SSHP_EXPECT_SSH="$ssh_binary" \
+        SSHP_EXPECT_LOG="$windows_diagnostic_file" \
+        SSHP_EXPECT_TRANSCRIPT="$windows_transcript_file" \
+        "$expect_binary" -c '
+set timeout -1
+log_user 1
+log_file -noappend $env(SSHP_EXPECT_TRANSCRIPT)
+spawn $env(SSHP_EXPECT_SSH) \
+    -tt \
+    -o ConnectTimeout=10 \
+    -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=6 \
+    -o TCPKeepAlive=yes \
+    -E $env(SSHP_EXPECT_LOG) \
+    -- $env(SSHP_EXPECT_HOST) $env(SSHP_EXPECT_COMMAND)
+set detached 0
+set interact_status [catch {
+    interact -o -re {(?:Bye from Zellij!|Connection to [^[:space:]]+ closed(?: by remote host)?\.?)} {
+        # Windows Zellij can emit its detach marker, or only close the SSH session,
+        # while the ConPTY stays open.
+        set detached 1
+        catch {exec kill -TERM [exp_pid]}
+    }
+} interact_error]
+log_file
+set wait_status [catch {wait} result]
+set transcript ""
+if {[file exists $env(SSHP_EXPECT_TRANSCRIPT)]} {
+    set transcript_channel [open $env(SSHP_EXPECT_TRANSCRIPT) r]
+    fconfigure $transcript_channel -translation binary
+    set transcript [read $transcript_channel]
+    close $transcript_channel
+}
+set transport_line_seen [regexp {Connection to [^[:space:]]+ closed(?: by remote host)?\.?} $transcript]
+if {$wait_status == 0 && [llength $result] >= 4 && [lindex $result 3] == 255 && $transport_line_seen} {
+    set diagnostic [open $env(SSHP_EXPECT_LOG) a]
+    puts $diagnostic "Connection to $env(SSHP_EXPECT_HOST) closed by remote host."
+    close $diagnostic
+}
+if {$wait_status != 0} {
+    set diagnostic [open $env(SSHP_EXPECT_LOG) a]
+    puts $diagnostic "sshp: interactive SSH transport lost; child state unavailable after interact"
+    close $diagnostic
+    exit 255
+}
+if {$detached} {
+    exit 0
+}
+if {[llength $result] >= 5 && [lindex $result 4] eq "CHILDKILLED"} {
+    set diagnostic [open $env(SSHP_EXPECT_LOG) a]
+    puts $diagnostic "sshp: interactive SSH transport lost; child terminated by [lindex $result 5]"
+    close $diagnostic
+    exit 255
+}
+if {$interact_status != 0} {
+    set diagnostic [open $env(SSHP_EXPECT_LOG) a]
+    puts $diagnostic "sshp: interactive SSH session ended unexpectedly: $interact_error"
+    close $diagnostic
+    exit 255
+}
+exit [lindex $result 3]
+'; then
+        windows_status=0
+    else
+        windows_status=$?
+    fi
+    require_runtime_file "$windows_diagnostic_file"
+    require_runtime_file "$windows_transcript_file"
+    if [ -f "$windows_transcript_file" ]; then
+        require_runtime_file "$windows_diagnostic_file"
+        require_existing_runtime_file "$windows_transcript_file" || {
+            transcript_read_status=$?
+            remove_runtime_file "$windows_transcript_file" || true
+            return "$transcript_read_status"
+        }
+        cat "$windows_transcript_file" >> "$windows_diagnostic_file" || printf '%s\n' "$program: failed to collect interactive SSH transcript." >&2
+    fi
+    remove_runtime_file "$windows_transcript_file" || true
+    return "$windows_status"
+}
+
+# The Windows session command, byte-for-byte the shape sshp.ps1's
+# Get-WindowsSessionCommand emits: a short `powershell.exe -EncodedCommand`
+# remote command whose script runs the Zellij the PROBE resolved.  Built once,
+# after --check has exited, so --check never depends on it.
+build_windows_session_command() {
+    if [ -z "$windows_zellij_path" ]; then
+        fail 'internal error: no resolved Zellij path from the probe; refusing to start a Windows session'
+    fi
+    # The path is remote-supplied text that becomes a single-quoted PowerShell
+    # literal.  Refuse rather than escape, like the twin: a well-formed resolved
+    # path contains none of these, so a value that does is a resolver defect or a
+    # hostile probe answer, and neither may reshape the command.  CR and LF are
+    # already impossible here -- probe_marker_value strips CR and reads one line
+    # -- so this branch is the twin's guard mirrored for defence in depth, not a
+    # fourth reachable state.
+    case "$windows_zellij_path" in
+        *"'"*)
+            fail 'the resolved Zellij path contains a quote or line break; refusing to build the session command'
+            ;;
+    esac
+    # NOT `[[:cntrl:]]`: in the C locale that class also contains DEL (0x7F),
+    # which the twin's `[\x00-\x1f]` does not -- an over-strict guard is its own
+    # one-sided divergence.  The class is built with printf so the range is the
+    # bytes themselves rather than an escape the local grep may or may not
+    # understand (measured: macOS grep accepts this, `\x` is not portable).
+    windows_path_control_class=$(printf '[\001-\037]')
+    path_control_matches=$(printf '%s\n' "$windows_zellij_path" | LC_ALL=C grep -E -c "$windows_path_control_class") || path_control_matches=0
+    if [ "${path_control_matches:-0}" -gt 0 ]; then
+        fail 'the resolved Zellij path contains a control character; refusing to build the session command'
+    fi
+    # 1024, not a round number of our own choosing: it is the twin's bound, and
+    # the two clients must refuse the same answer.  smoke/19 reads it out of
+    # sshp.ps1 rather than restating it.  The bound is the command-line budget:
+    # this value rides a base64 payload inside a command line sshd TRUNCATES past
+    # the DefaultShell limit (measured 8,125 for powershell.exe).
+    #
+    # The UNIT is the twin's too, and `${#windows_zellij_path}` is not it.  That
+    # counts BYTES under dash (the /bin/sh on Debian/Ubuntu) and under any C
+    # locale, and CODE POINTS under bash with a UTF-8 locale -- one path, three
+    # answers (measured 2026-10-29: a 420-unit CJK path is 1220 bytes; bash
+    # accepted it, dash and LC_ALL=C refused it, the twin accepted it.  600
+    # emoji are 620 code points but 1220 units, so bash ACCEPTED what the twin
+    # refuses).  .NET's String.Length counts UTF-16 CODE UNITS, so this counts
+    # the UTF-16LE bytes and halves them -- the same number, and the unit the
+    # command line actually spends, since the payload is base64 over UTF-16LE at
+    # two bytes per unit.
+    #
+    # NOT `iconv ... >/dev/null` as a validity probe: on macOS that fails with
+    # ENOTTY ("Inappropriate ioctl for device") once the conversion output is
+    # large enough, so a perfectly valid long path reads as invalid (measured
+    # 2026-10-29: 340 CJK chars fine, 360 fail, ASCII of twice the byte count
+    # fine -- the trigger is not simply size).  A pipe or a regular file is
+    # reliable.  Validity is a round trip instead, the same idiom the payload
+    # check below uses: a truncated conversion cannot round-trip, and `wc -c`
+    # on a failed pipeline would otherwise count a PREFIX -- an undercount that
+    # only the payload check would catch, after a raw `iconv:` line had already
+    # reached the user's terminal.
+    command -v iconv >/dev/null 2>&1 || fail 'cannot encode the Windows session command; iconv is required'
+    command -v base64 >/dev/null 2>&1 || fail 'cannot encode the Windows session command; base64 is required'
+    windows_zellij_path_roundtrip=$(printf '%s' "$windows_zellij_path" |
+        iconv -f UTF-8 -t UTF-16LE 2>/dev/null |
+        iconv -f UTF-16LE -t UTF-8 2>/dev/null) || windows_zellij_path_roundtrip=''
+    if [ "$windows_zellij_path_roundtrip" != "$windows_zellij_path" ]; then
+        fail 'the resolved Zellij path is not valid UTF-8; refusing to build the session command'
+    fi
+    windows_zellij_path_utf16_bytes=$(printf '%s' "$windows_zellij_path" | iconv -f UTF-8 -t UTF-16LE | wc -c) ||
+        windows_zellij_path_utf16_bytes=''
+    windows_zellij_path_utf16_bytes=$(printf '%s' "$windows_zellij_path_utf16_bytes" | tr -d '[:space:]')
+    case "$windows_zellij_path_utf16_bytes" in
+        ''|*[!0123456789]*)
+            fail 'cannot measure the resolved Zellij path; refusing to build the session command'
+            ;;
+    esac
+    if [ "$((windows_zellij_path_utf16_bytes / 2))" -gt "$windows_zellij_path_limit" ]; then
+        fail "the resolved Zellij path is longer than $windows_zellij_path_limit characters; refusing to build the session command"
+    fi
+
+    # `-Command` would put single quotes on a command line that cmd.exe must
+    # parse; `-EncodedCommand` keeps the whole line to the base64 alphabet, so
+    # the command survives any DefaultShell.  That is the twin's reasoning and
+    # the reason this is not a plain `powershell.exe -Command`.
+    # LF, not CRLF, between the two lines and no trailing newline: measured
+    # 2026-10-29 against `[Convert]::ToBase64String` on the same asset -- the
+    # PowerShell here-string in sshp.ps1 produces exactly this byte string.
+    windows_session_script=$(printf '%s\n%s' \
+        "\$ErrorActionPreference = 'Stop'" \
+        "& '$windows_zellij_path' attach --create '$session'") ||
+        fail 'cannot build the Windows session command'
+    windows_session_payload=$(printf '%s' "$windows_session_script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n') ||
+        fail 'cannot encode the Windows session command'
+    # An interrupted encode yields SHORTER valid base64, which PowerShell then
+    # runs as a truncated script -- so verify the round trip rather than trust
+    # the exit status.  This is the same reason agentq's POSIX client verifies
+    # UTF-16LE identity before sending (see the 23,210-char truncation in
+    # docs/PLAN.md A21); here the corruption source is the pipeline, not sshd.
+    windows_session_check=$(printf '%s' "$windows_session_payload" | base64 -d 2>/dev/null | iconv -f UTF-16LE -t UTF-8 2>/dev/null) ||
+        windows_session_check=''
+    if [ "$windows_session_check" != "$windows_session_script" ]; then
+        fail 'the encoded Windows session command did not round-trip; refusing to start a Windows session'
+    fi
+    windows_session_command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $windows_session_payload"
+}
+
+run_windows_interactive_session() {
+    windows_diagnostic_file=$1
+
+    if [ -t 0 ] && [ -t 1 ] && command -v expect >/dev/null 2>&1; then
+        run_windows_interactive_session_with_expect "$windows_diagnostic_file"
+        return $?
+    fi
+
+    # The command travels as ssh's REMOTE command, not as a line typed into the
+    # remote shell.  It used to be a FIFO-fed `exec zellij attach --create
+    # '<name>'` on the assumption that the Windows SSH server starts Git Bash as
+    # its default shell -- but SKILL.md records three DefaultShell values, all
+    # three measured on real hosts, and sshd's own default is `cmd.exe`.  That
+    # line asked those shells to run a POSIX builtin (`exec` is not a cmd.exe
+    # command and not a PowerShell one), and asked PATH for `zellij` at the very
+    # moment the probe had just resolved it by absolute path -- the stale
+    # SSH-server PATH the probe's own comment (see prepare_remote) exists to
+    # avoid.  The twin sends an encoded command instead and is not exposed to
+    # either.  Measured 2026-10-29.
+    if run_ssh_logged "$windows_diagnostic_file" \
+            -tt \
+            -o ConnectTimeout=10 \
+            -o ServerAliveInterval=10 \
+            -o ServerAliveCountMax=6 \
+            -o TCPKeepAlive=yes \
+            -- "$host" "$windows_session_command"; then
+        windows_status=0
+    else
+        windows_status=$?
+    fi
+    return "$windows_status"
+}
+
+prompt_install() {
+    if [ ! -t 0 ]; then
+        printf '%s\n' "$program: dependency installation requires an interactive local terminal." >&2
+        return 1
+    fi
+    printf '%s' 'sshp: install the missing remote dependency automatically now? [y/N] ' >&2
+    if IFS= read -r answer; then
+        :
+    else
+        answer=
+    fi
+
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+        *)
+            printf '%s\n' 'sshp: dependency installation declined.' >&2
+            return 1
+            ;;
+    esac
+}
+
+probe_remote_unix() {
+    run_ssh_logged_bounded "$1" \
+        -T \
+        -o ConnectTimeout=10 \
+        -o ServerAliveInterval=10 \
+        -o ServerAliveCountMax=6 \
+        -o TCPKeepAlive=yes \
+        -- "$host" "$remote_probe_command"
+}
+
+install_remote_unix() {
+    run_ssh_logged_bounded "$1" \
+        -tt \
+        -o ConnectTimeout=10 \
+        -o ServerAliveInterval=10 \
+        -o ServerAliveCountMax=6 \
+        -o TCPKeepAlive=yes \
+        -- "$host" "$remote_install_command"
+}
+
+probe_reports_marker() {
+    # $1 = probe output, $2 = an ERE anchored at BOTH ends of a line.
+    #
+    # The Windows twin matches `(?m)^__SSHP_READY__:Windows$` -- the marker
+    # must be a WHOLE LINE.  This side matched a glob against the entire
+    # output (`*__SSHP_READY__:*`), so a banner, motd, or shell-profile line
+    # that merely CONTAINED the phrase was read as a protocol answer: measured
+    # 2026-10-17, `banner: __SSHP_READY__:Linux is a phrase` exited 0 with
+    # "persistent remote session: ..." while sshp.ps1 refused it (exit 2).
+    # A remote that answers with a diagnostic mentioning a marker must not be
+    # able to steer the client; the marker is the contract, and a contract is
+    # a line, not a substring.
+    #
+    # CR is stripped first: the twin normalises CRLF (ConvertTo-MarkerText),
+    # and a PowerShell-side answer can arrive with CRLF through sshd -- with a
+    # `$`-anchored pattern a trailing CR would silently break every match.
+    # grep -E is already a local dependency (ssh_transport_error uses it);
+    # a `while read` pipeline would run in a subshell and lose the result.
+    #
+    # `grep -c` and an arithmetic test, NOT `grep -q`: under `set -o pipefail`
+    # a quiet grep exits at its first match, `tr` takes SIGPIPE, and a FOUND
+    # marker reads as ABSENT -- a real protocol answer dropped.  `-c` must read
+    # every line to count, so the writer can never be killed early; the count
+    # is what makes "found" mean found.  (A here-string would also avoid the
+    # pipe, but this file is #!/bin/sh and dash has none.)
+    marker_matches=$(printf '%s\n' "$1" | LC_ALL=C tr -d '\r' | LC_ALL=C grep -E -c "$2") || marker_matches=0
+    [ "${marker_matches:-0}" -gt 0 ]
+}
+
+probe_marker_value() {
+    # $1 = probe output, $2 = the marker's literal line prefix.  Prints the
+    # FIRST matching line's remainder with surrounding whitespace trimmed, or
+    # nothing -- the twin's `(?m)^<prefix>(.+)$` + `.Trim()`.
+    #
+    # Same CR normalisation as probe_reports_marker (the twin runs
+    # ConvertTo-MarkerText before matching, and a PowerShell answer can arrive
+    # with CRLF through sshd).  Every stage reads to EOF on purpose: `head -n 1`
+    # would exit at the first match and SIGPIPE the writer, which is exactly how
+    # smoke/19 once reported a FOUND marker as absent.
+    #
+    # $2 is a literal prefix (no BRE metacharacters), so it is safe to
+    # interpolate; the VALUE -- which may contain slashes and quotes -- only
+    # ever appears in the pattern space, never in the expression.
+    marker_value_all=$(printf '%s\n' "$1" | LC_ALL=C tr -d '\r' | LC_ALL=C sed -n "s/^$2//p") || marker_value_all=''
+    marker_value_first=$(printf '%s\n' "$marker_value_all" |
+        LC_ALL=C sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
+        LC_ALL=C sed -n '1p') || marker_value_first=''
+    printf '%s' "$marker_value_first"
+}
+
+prepare_remote() {
+    allow_install=$1
+    installation_attempted=0
+    reconnect_attempts=0
+    probe_diagnostic_file="$ssh_runtime_directory/probe.stderr"
+    install_diagnostic_file="$ssh_runtime_directory/install.stderr"
+
+    while :; do
+        remote_platform=''
+        remote_ready=false
+        windows_probe_required=false
+
+        if probe_output=$(probe_remote_unix "$probe_diagnostic_file"); then
+            if probe_reports_marker "$probe_output" '^__SSHP_WINDOWS_SHELL__:(MINGW|MSYS|CYGWIN).*$'; then
+                remote_platform=windows
+                windows_probe_required=true
+            elif probe_reports_marker "$probe_output" '^__SSHP_READY__:.+$'; then
+                remote_platform=unix
+                remote_ready=true
+            fi
+        else
+            unix_probe_status=$?
+            if [ "$unix_probe_status" -eq 255 ] && ssh_transport_error "$probe_diagnostic_file"; then
+                reconnect_attempts=$((reconnect_attempts + 1))
+                if [ "$check_only" = true ] && [ "$reconnect_attempts" -gt "$check_reconnect_attempts" ]; then
+                    printf '%s\n' "$program: SSH transport stayed down after $check_reconnect_attempts reconnect attempts; giving up (--check does not retry forever)." >&2
+                    return 255
+                fi
+                printf '%s\n' "$program: initial SSH transport lost; reconnecting in ${reconnect_delay}s..." >&2
+                sleep "$reconnect_delay"
+                continue
+            fi
+
+            if probe_reports_marker "$probe_output" '^__SSHP_WINDOWS_SHELL__:(MINGW|MSYS|CYGWIN).*$' ||
+                probe_reports_marker "$probe_output" '^__SSHP_INSTALL_REQUIRED__:(MINGW|MSYS|CYGWIN).*$' ||
+                probe_reports_marker "$probe_output" '^__SSHP_INSTALL_UNAVAILABLE__:(MINGW|MSYS|CYGWIN).*$'; then
+                remote_platform=windows
+                windows_probe_required=true
+            elif probe_reports_marker "$probe_output" '^__SSHP_INSTALL_REQUIRED__:.+$'; then
+                remote_platform=unix
+            elif probe_reports_marker "$probe_output" '^__SSHP_INSTALL_UNAVAILABLE__:.+$'; then
+                printf '%s\n' "$program: persistent remote session unavailable: install tmux, GNU screen, or Zellij manually on the remote host." >&2
+                return 127
+            fi
+        fi
+
+        if [ "$remote_platform" = unix ]; then
+            if [ "$remote_ready" = true ]; then
+                return 0
+            fi
+            if [ "$allow_install" != true ]; then
+                printf '%s\n' "$program: persistent remote session unavailable: tmux, GNU screen, or Zellij is required." >&2
+                return 127
+            fi
+            if [ "$installation_attempted" -eq 1 ]; then
+                printf '%s\n' "$program: installation completed, but the dependency is still unavailable in a fresh SSH session." >&2
+                return 127
+            fi
+            if ! prompt_install; then
+                return 1
+            fi
+            if install_remote_unix "$install_diagnostic_file"; then
+                install_status=0
+            else
+                install_status=$?
+            fi
+            if [ "$install_status" -eq 255 ] && ssh_transport_error "$install_diagnostic_file"; then
+                printf '%s\n' "$program: installation SSH transport was lost; installation state is unknown, so it will not be retried automatically." >&2
+                return 255
+            fi
+            [ "$install_status" -eq 0 ] || return "$install_status"
+            installation_attempted=1
+            continue
+        fi
+
+        # Use native PowerShell for every Windows target, including Git Bash.
+        # This avoids stale SSH-server PATH values after WinGet, Scoop, or Chocolatey installs.
+        if probe_output=$(run_windows_remote_command "$probe_diagnostic_file" false "$windows_probe_script"); then
+            if probe_reports_marker "$probe_output" '^__SSHP_READY__:Windows$'; then
+                remote_platform=windows
+                windows_zellij_path=$(probe_marker_value "$probe_output" '__SSHP_ZELLIJ__:')
+                return 0
+            fi
+            printf '%s\n' "$program: remote dependency probe returned an unexpected Windows response." >&2
+            return 2
+        else
+            windows_probe_status=$?
+            if [ "$windows_probe_status" -eq 255 ] && ssh_transport_error "$probe_diagnostic_file"; then
+                reconnect_attempts=$((reconnect_attempts + 1))
+                if [ "$check_only" = true ] && [ "$reconnect_attempts" -gt "$check_reconnect_attempts" ]; then
+                    printf '%s\n' "$program: SSH transport stayed down after $check_reconnect_attempts reconnect attempts; giving up (--check does not retry forever)." >&2
+                    return 255
+                fi
+                printf '%s\n' "$program: initial SSH transport lost; reconnecting in ${reconnect_delay}s..." >&2
+                sleep "$reconnect_delay"
+                continue
+            fi
+            # Marker-first, status-second -- the Windows twin's routing
+            # since 0.1.16.  An sshd whose DefaultShell is powershell.exe
+            # flattens a native child's exit code to 1 (A5b), so an
+            # installable host answers 1+REQUIRED; the old exact-42 check
+            # called that "invalid Windows install status" (exit 2) and
+            # pointed at the protocol instead of the missing dependency.
+            # Measured 2026-10-17: this side exited 2 while sshp.ps1 exited
+            # 127 on the same answer -- the same one-side-only divergence
+            # 0.1.16 set out to end.  A zero status with this marker never
+            # reaches this branch (that is the success branch above, which
+            # refuses an unrecognised success response), and a transport
+            # failure without our marker takes the 255 branch before this.
+            # The markers are line-anchored (probe_reports_marker), like the
+            # twin's `(?m)^...$`: a diagnostic that merely mentions one must
+            # not route the client.
+            if probe_reports_marker "$probe_output" '^__SSHP_INSTALL_REQUIRED__:Windows$'; then
+                remote_platform=windows
+            elif probe_reports_marker "$probe_output" '^__SSHP_INSTALL_UNAVAILABLE__:Windows$'; then
+                printf '%s\n' "$program: persistent remote session unavailable: native Zellij is required on Windows and no supported installer was found." >&2
+                return 127
+            else
+                refuse_unlaunchable_ssh_binary "$windows_probe_status"
+                if [ "$windows_probe_required" = true ]; then
+                    printf '%s\n' "$program: remote dependency probe failed for the Windows shell." >&2
+                else
+                    printf '%s\n' "$program: remote dependency probe failed for both Unix and Windows shells." >&2
+                fi
+                return "$windows_probe_status"
+            fi
+        fi
+
+        if [ "$allow_install" != true ]; then
+            printf '%s\n' "$program: persistent remote session unavailable: native Zellij is required on Windows." >&2
+            return 127
+        fi
+        if [ "$installation_attempted" -eq 1 ]; then
+            printf '%s\n' "$program: installation completed, but the dependency is still unavailable in a fresh SSH session." >&2
+            return 127
+        fi
+        if ! prompt_install; then
+            return 1
+        fi
+        if run_windows_remote_command "$install_diagnostic_file" false "$windows_install_script"; then
+            install_status=0
+        else
+            install_status=$?
+        fi
+        if [ "$install_status" -eq 255 ] && ssh_transport_error "$install_diagnostic_file"; then
+            printf '%s\n' "$program: installation SSH transport was lost; installation state is unknown, so it will not be retried automatically." >&2
+            return 255
+        fi
+        [ "$install_status" -eq 0 ] || return "$install_status"
+        installation_attempted=1
+    done
+}
+
+remote_command="
+if command -v tmux >/dev/null 2>&1; then
+    exec tmux new-session -A -s '$session'
+fi
+if command -v screen >/dev/null 2>&1; then
+    exec screen -xRR -S '$session'
+fi
+if command -v zellij >/dev/null 2>&1; then
+    exec zellij attach --create '$session'
+fi
+printf '%s\\n' 'sshp: remote host has neither tmux, GNU screen, nor Zellij.' >&2
+exit 127
+"
+
+if [ "$check_only" = true ]; then
+    allow_install=false
+else
+    allow_install=true
+fi
+prepare_remote "$allow_install"
+
+if [ "$check_only" = true ]; then
+    case "$remote_platform" in
+        windows) printf '%s\n' 'persistent remote session: Zellij (Windows)' ;;
+        unix) printf '%s\n' 'persistent remote session: tmux, GNU screen, or Zellij' ;;
+        *) fail 'internal error: remote platform was not set by the dependency probe' ;;
+    esac
+    exit 0
+fi
+
+# Built here, after --check has exited: --check is a read-only probe and must
+# not acquire a dependency on iconv/base64 or on a well-formed resolved path.
+if [ "$remote_platform" = windows ]; then
+    build_windows_session_command
+fi
+
+while :; do
+    case "$remote_platform" in
+        windows)
+            session_diagnostic_file="$ssh_runtime_directory/windows-session.stderr"
+            if run_windows_interactive_session "$session_diagnostic_file"; then
+                session_exit=0
+            else
+                session_exit=$?
+            fi
+            ;;
+        unix)
+            session_diagnostic_file="$ssh_runtime_directory/unix-session.stderr"
+            if run_ssh_logged "$session_diagnostic_file" \
+                -tt \
+                -o ConnectTimeout=10 \
+                -o ServerAliveInterval=10 \
+                -o ServerAliveCountMax=6 \
+                -o TCPKeepAlive=yes \
+                -- "$host" "$remote_command"; then
+                session_exit=0
+            else
+                session_exit=$?
+            fi
+            ;;
+        *)
+            fail "unsupported remote platform state: $remote_platform"
+            ;;
+    esac
+
+    # OpenSSH reports lost transports as 255. A normal remote exit must not
+    # reopen a session that the user intentionally closed or detached from.
+    [ "$session_exit" -eq 255 ] || exit "$session_exit"
+    ssh_transport_error "$session_diagnostic_file" || exit "$session_exit"
+
+    printf '%s\n' "$program: SSH transport lost; reconnecting in ${reconnect_delay}s..." >&2
+    sleep "$reconnect_delay"
+done
