@@ -142,6 +142,19 @@ report() {
 # a fork per rule per line is 165k forks on a 33k-line tree and this project has
 # measured fork+exec at ~15ms -- that shape takes tens of minutes.  Measured on
 # this tree: the per-line version did not finish in 120s.
+# rule_regex <rule> -- the rule's expression, for the case-only audit below.
+rule_regex() {
+    case "$1" in
+    R1) printf '%s' "$RE_R1" ;;
+    R2) printf '%s' "$RE_R2" ;;
+    R3) printf '%s' "$RE_R3" ;;
+    R4) printf '%s' "$RE_R4" ;;
+    R5) printf '%s' "$RE_R5" ;;
+    R6) printf '%s' "$RE_R6" ;;
+    R7) printf '%s' "$RE_R7" ;;
+    esac
+}
+
 first_match() {
     local rule=$1 line=$2 got
     case "$rule" in
@@ -380,6 +393,41 @@ expect() { # expect <fire|silent> <rule> <text> <what>
     esac
 }
 
+# NO NEGATIVE SAMPLE MAY BE EXCLUDED BY LETTER CASE ALONE.
+#
+# 2026-11-29: R7 required an uppercase first letter and recorded "lowercase
+# dated file names" as a deliberate edge, with a negative sample pinning it. A
+# real computer name was written in lowercase, followed by its account name, and
+# was published for seven weeks. The rule could not see it -- the exemption was
+# letter case, and letter case is not evidence that a token is not a hostname.
+# The pinned negative was a shape this repository never contained, so the
+# exemption bought nothing while costing the whole class.
+#
+# The check: a negative sample must be excluded for a STRUCTURAL reason. If the
+# rule's own regex matches the sample case-insensitively but not case-
+# sensitively, then case is the only thing separating it -- exactly the shape
+# that failed. Structural exclusions (a dated tag has no letters after the
+# date; a synthetic task id has no date) fail both ways and stay quiet.
+audit_case_only_exemptions() { # <rule> <negative text> <what>
+    local rule=$1 text=$2 what=$3 regex
+    regex=$(rule_regex "$rule")
+    [ -n "$regex" ] || return 0
+    # Here-strings, not a pipeline: under pipefail a quiet grep exits on the
+    # match, the writer takes SIGPIPE, and the pipeline reports 141 -- a FOUND
+    # match reads as absent.  smoke/01's repo_pipes rule rejects the shape, and
+    # it caught this exact pair on the first run of this audit.
+    if grep -qE "$regex" <<< "$text"; then
+        return 0   # it fires; `expect silent` already owns that failure
+    fi
+    # ...and the same with `-i`.  If THIS one matches, case is the only reason
+    # the sample stays quiet.
+    if grep -qiE "$regex" <<< "$text"; then
+        printf 'self-test: rule %s excludes %s by LETTER CASE alone -- that is not a structural reason, and it is how a real hostname went unseen on 2026-11-29\n' \
+            "$rule" "$what" >&2
+        selftest_failures=$((selftest_failures + 1))
+    fi
+}
+
 s_ipv4=$(printf '%s.%s.%s.%s' 10 0 91 3)
 s_mdns=$(printf '%s.%s' Example-Mac local)
 s_user=$(printf '%s@%s' someone host7A2B3C)
@@ -427,6 +475,25 @@ expect silent R6 "$s_benign"      'unrelated numbers'
 expect fire   R7 "$s_machine"     'a date-stamped computer name'
 expect silent R7 "$s_taskid"      'a synthetic task id (digits are not a date)'
 expect silent R7 "$s_datedtag"    'a dated release tag (nothing after the date)'
+
+# Every negative above is also audited for the failure mode that let a real
+# hostname through: an exemption that rests on letter case alone.  Two shapes
+# here are excluded structurally and stay quiet -- a synthetic task id (the
+# digits are not a date) and a dated tag (nothing follows the date) -- while a
+# negative that only a case-sensitive match rejects now fails the check.
+audit_case_only_exemptions R1 "$s_loopback"      'loopback'
+audit_case_only_exemptions R1 "$s_unspec"        'the unspecified address'
+audit_case_only_exemptions R1 "$s_benign"        'unrelated numbers'
+audit_case_only_exemptions R3 "$s_placeholder"   'the <user>@<host> placeholder'
+audit_case_only_exemptions R3 "$s_fixture"       'the smoke fixture account'
+audit_case_only_exemptions R4 "$s_fixture"       'the smoke fixture account'
+audit_case_only_exemptions R4 "$s_benign"        'unrelated numbers'
+audit_case_only_exemptions R5 "$s_benign"        'unrelated numbers'
+audit_case_only_exemptions R6 "$s_reserved_fqdn" 'a reserved .example FQDN'
+audit_case_only_exemptions R6 "$s_mdns"          'the .local sample'
+audit_case_only_exemptions R6 "$s_benign"        'unrelated numbers'
+audit_case_only_exemptions R7 "$s_taskid"        'a synthetic task id'
+audit_case_only_exemptions R7 "$s_datedtag"      'a dated release tag'
 # Flipped to `fire` on 2026-11-29: this EXACT shape is what a real computer
 # name looked like when it leaked into a published file.
 expect fire   R7 "$s_lowerdate"   'a lowercase date-stamped name (the shape that leaked)'
