@@ -84,6 +84,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-29  **本仓是公开仓库，而树里带着本机标识**：一份 2026-10-20 的真机验证记录写了 Windows **计算机名与其后的账户名**，另一处点了测试 VM 的名字。已被公开。`smoke/16` 的 `R7` 正是为「日期戳计算机名」设的，但它**只认大写开头**、并把「小写日期名」写成刻意边界——而这次泄漏正好是小写，所以规则结构上看不见；更糟的是钉住那条边界的负样本（一个「小写+日期+尾字母」的假想文件名）在本仓压根不存在，**误报是假设的、漏报是真的**。改法：`R7` 改成**大小写不敏感**，原负样本翻成正样本，理由写进规则；改动前实测整树 **0 命中**，所以收紧不带来任何误报。三处字面量已替换为 `<计算机名>\<用户>` / 「一台测试 VM」。**注意：这只清了树，历史没清**（见 `docs/PLAN.md` 的对应条目与用户决定）。
+  |  `smoke/16` → `files=150 rules=7 selftest=calibrated violations=0`；全树对三类标识（计算机名、账户名、VM 名）复查 0 命中；`smoke/01` 通过
+
 2026-11-28  复审换到「从没审过的资产」：服务定义（`pueue.yml`、systemd 单元、两个 launchd plist）与全仓引用完整性。引用完整性没发现问题（13 条疑似缺失全是 smoke 夹具里的相对路径）。**服务定义引出一条真缺口**：`KillMode=control-group` 与 launchd 没有 `AbandonProcessGroup`，意味着停服务必然连带杀掉正在跑的任务；安装器**代码里**对此有正确守卫（读队列状态，要求每个任务都带 `status.Done`，否则退 2 `existing AgentQ queue has active tasks or its state is invalid`），但 **`install.md` 与 `SKILL.md` 都没写这条前提**——运维照着文档在任务跑着时升级，只会撞上一个退 2，而文档里没有任何地方提示「先等任务跑完」。真机实测（Linux 测试机，`sleep 300` 运行中）：安装器退 2，**版本未变、无事务残留、任务继续跑到 `Success`**；任务结束后重跑立刻成功。`install.md` 已补这条前提与两个错误消息。另：这条缺口**不是**代码缺陷，是文档缺失，所以改的是文档而不是守卫。**同日把 0.1.55 推到三台**：Linux 的 177/2/235 全保、`no-residue`、systemd active；macOS `INSTALLER_EXIT=0` 且数据目录齐全；Windows 客户端 `0.1.55`；升级后跨主机 `submit` → `wait` → `logs`（`0.1.55-ok`）→ `remove` → tombstone `state:"removed"` 全通。
   |  真机：运行中→退 2 且任务存活至 `Success`、版本未变、无残留；结束后→`INSTALLER_EXIT=0`。`./run-tests.sh` → **33 ran, 0 skipped, 0 partial, 0 failed（3837s）**；`smoke/16` 引用完整性复核无真断链
 
