@@ -95,9 +95,17 @@ RE_R6='[A-Za-z0-9][A-Za-z0-9-]*\.(internal|intranet|lan|corp|localdomain|home)([
 #     needs BOTH edges removed before it matches -- measured, not assumed.  It
 #     does NOT cover
 #     account names (arbitrary words, removed by reading -- the way the
-#     2026-09-27 cleanup did it) nor lowercase or dateless bare host names;
-#     those stay inside the boundary the header records.
-RE_R7='[A-Z][A-Z0-9]*-20[0-9]{6}[A-Z][A-Z0-9]*'
+#     2026-09-27 cleanup did it) nor dateless bare host names; that stays inside
+#     the boundary the header records.
+#     CASE-INSENSITIVE since 2026-11-29.  It used to require an uppercase first
+#     letter, and on that day a real leak was found sitting inside the gap: a
+#     computer name written in lowercase, followed by its account name, in a
+#     file that is published.  The uppercase-only form had been documented as a
+#     deliberate edge ("lowercase dated file names"), but the negative that
+#     pinned it was a shape this repository does not actually contain, while the
+#     miss was real.  Measured before widening: zero hits across the whole tree,
+#     so the widening buys the class without a single false positive here.
+RE_R7='[A-Za-z][A-Za-z0-9]*-20[0-9]{6}[A-Za-z][A-Za-z0-9]*'
 # R1 additionally excludes these, which are fixtures rather than hosts.
 RE_R1_ALLOW='^(127\.|0\.0\.0\.0$)'
 
@@ -419,7 +427,9 @@ expect silent R6 "$s_benign"      'unrelated numbers'
 expect fire   R7 "$s_machine"     'a date-stamped computer name'
 expect silent R7 "$s_taskid"      'a synthetic task id (digits are not a date)'
 expect silent R7 "$s_datedtag"    'a dated release tag (nothing after the date)'
-expect silent R7 "$s_lowerdate"   'a lowercase dated file name'
+# Flipped to `fire` on 2026-11-29: this EXACT shape is what a real computer
+# name looked like when it leaked into a published file.
+expect fire   R7 "$s_lowerdate"   'a lowercase date-stamped name (the shape that leaked)'
 
 # The R4 path exemption's SCOPE, pinned in both directions: the workflows
 # directory is exempt, and nothing else is.  Without this, widening the pattern
