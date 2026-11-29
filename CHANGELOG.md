@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.56](https://github.com/MisonL/agentq/releases/tag/v0.1.56)**（2026-11-29）— 第一百一十一类：退出码表**漏了三个可达的码**。普查发现客户端会 `return` 出 `255`（ssh 传输故障，**唯一可重试**的一类）与 `127`（本机缺 `iconv`/`base64`），并 `exit 130`（被信号终止），而表里只写了 `42-45`/`124`。`SKILL.md` 与 `CLAUDE.md` 两张表都补齐。
 - **[v0.1.55](https://github.com/MisonL/agentq/releases/tag/v0.1.55)**（2026-11-28）— 第一百一十类：一条**只存在于代码里**的升级前提。队列里有未结束任务时安装器会退 2 拒绝（因为停服务会连带杀掉 pueued 的子进程：systemd 是 `KillMode=control-group`、launchd 没有 `AbandonProcessGroup`），而文档从没写过要先等任务跑完。真机实测确认拒绝是无损的，`install.md` 已补。
 - **[v0.1.54](https://github.com/MisonL/agentq/releases/tag/v0.1.54)**（2026-11-28）— 第一百零八类：真机验收带出来的一处文档措辞。`logs` 超限时服务端写的那行人类可读提示**不会**经客户端转发（客户端只转发 `reason=` 令牌），实测 `logs --tail all` 越界时客户端 stderr 为空、只退 6；`contract.md` 改为按实测描述，并记下三台真机的 0.1.53 验收与**首次跨主机（Windows 客户端 → Linux 服务端）协议证据**。
 - **[v0.1.53](https://github.com/MisonL/agentq/releases/tag/v0.1.53)**（2026-11-27）— 第一百零七类：`--tail` 限行不限字节，所以 `logs` 没有内存上界。实测 50 MiB 单行日志峰值 420 MiB，小主机上会 OOM；现在 16 MiB 窗口上限，超了按契约答 `6` 并点名字节数，**不截断**（截断的日志看起来是完整的）。另删掉 `compact_log` 里重复了一次的沿用守卫。
@@ -83,6 +84,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-11-29  **退出码普查：文档表漏了三个可达的码**（只改 `skill/SKILL.md` 与 `CLAUDE.md` 的表格，资产行为零变更）。方法是不读代码读**码值全貌**：剥掉注释后统计每个资产真正会**产生**的退出码——服务端 `return` 只落在 `0`–`6`（正确），但客户端 `return` 出 **`255`**（ssh 传输故障，**唯一可重试**的一类，文档只在正文提过一句、表里没有）与 **`127`**（本机缺 `iconv`/`base64`，仅 Windows 编码路径），另有 `exit 130`（被 `HUP`/`INT`/`TERM` 终止，已清理临时文件，但**任务可能仍在跑**）。调用方按表分支时，这三个码是没有定义的。两张表都补了行，并写明「`255` 是唯一可重试的一类」「`130` 之后要用 `status`/`wait` 重新确认」。**一处自我纠正**：第一版普查把**注释里**的 `exit 126` 也算成了可达码，剥注释重做后确认客户端**不会**产生 `126`——本仓的 `exit 126` 只出现在解释「为什么不能有它」的注释里。
+  |  `smoke/01` 通过；`smoke/31` 索引与 tag 一致；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 1 failed（4114s）**，唯一失败是 `31-changelog-and-tags` 报「索引里有 v0.1.56 但还没有该 tag」——**这是预期内的先后顺序**（索引先写、tag 后打），补 tag 后该检查报 `index=57 tags=57 entries=273`
 
 2026-11-29  **一条面向用户的链接是 404**：`.github/ISSUE_TEMPLATE/feature_request.md` 指向 `skill/SKILL.md` 却写成 `../skill/SKILL.md`，从模板目录解析成 `.github/skill/SKILL.md`——不存在。此前没有任何规则解析过链接目标。新增 `smoke/34-markdown-links`：解析全仓 `.md` 的相对链接并验证目标存在（不碰 http(s)、锚点、围栏块；只保证目标存在，不保证链对了）。**最容易错的地方**是 markdown 没有转义，`` `[void](...)` `` 这类行内代码与链接同形——第一版因此报了 5 条假断链，现在先剥行内代码再抽取，并有「解析器必须会说 missing」的自检兜底。**两次被本仓规则拦下**：用了 `python3` 却没探测它能执行（`python3_census`）、新检查没同步进 `ci.yml` 的 pin。
   |  `smoke/34` → `links=45 broken=0 cases=3`；红证：还原那条链接 → 精确报出解析后的错误路径；`smoke/01` 通过

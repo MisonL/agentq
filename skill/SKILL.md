@@ -1,7 +1,7 @@
 ---
 name: agentq
 description: 将任意授权命令提交到已配置的远程主机并持久化跟踪进度、日志、结果、失败或取消。用户要求远程执行、后台执行、SSH 断线后继续、获取目标机任务进度或结果时使用；用户需要人类交互 SSH 会话保活和重连时使用随 Skill 提供的 sshp。本地调用端覆盖 Windows CMD、PowerShell、Git Bash 与 POSIX sh、bash、zsh；目标机支持 Windows、WSL、Linux、macOS；不在目标机运行 Codex。
-version: 0.1.55
+version: 0.1.56
 ---
 
 # AgentQ Remote Queue
@@ -56,6 +56,9 @@ agentq [--host <ssh-host>] doctor [--full]
 | `5` | 已移除（`removed`）；tombstone 保留期内可重复读到 | 否 |
 | `6` | 无法给出可信答案：`unavailable`（`wait` 的终态不可确认、**预算耗尽**；`logs` 的身份歧义或日志不可用；`status --task` 的身份歧义） | 否 |
 | `42-45` / `124` | Windows launcher / 平台探测超时 | 否 |
+| `255` | **ssh 传输故障**（连不上、认证失败、被 ssh 自己拒绝）。这是**唯一可重试**的一类：用**同一 request ID** `lookup` 对账，绝不换新 ID 重提同一命令 | 否 |
+| `127` | 客户端本机缺少它要用的辅助命令（仅在 Windows 编码路径上出现：`iconv` / `base64`）；**不是**目标的错，也不是参数错 | 否，装齐辅助命令后重跑 |
+| `130` | 被信号终止（`HUP`/`INT`/`TERM`），客户端已清理自己的临时文件。任务**可能仍在跑** | 否，用 `status`/`wait` 重新确认 |
 
 **`5` 和 `6` 都不是任务完成。** 退出码 `2` 的四类 `reason`（`protocol_error`、`lock_contention`、
 `task_not_running`、`deployment_state`）、每种的处置方式，以及每个命令的 JSON 形状，见
