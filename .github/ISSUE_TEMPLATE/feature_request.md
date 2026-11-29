@@ -9,7 +9,7 @@ labels: enhancement
 **What you tried instead**
 
 **Does it touch the protocol contract?** — exit codes, JSON fields, and accepted
-arguments are the contract in [`skill/SKILL.md`](../skill/SKILL.md); a change
+arguments are the contract in [`skill/SKILL.md`](../../skill/SKILL.md); a change
 there needs a version bump and a `docs/PLAN.md` entry. If the answer is "not sure",
 say so and the maintainer will figure it out with you.
 

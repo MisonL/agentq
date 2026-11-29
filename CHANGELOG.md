@@ -84,6 +84,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-29  **一条面向用户的链接是 404**：`.github/ISSUE_TEMPLATE/feature_request.md` 指向 `skill/SKILL.md` 却写成 `../skill/SKILL.md`，从模板目录解析成 `.github/skill/SKILL.md`——不存在。此前没有任何规则解析过链接目标。新增 `smoke/34-markdown-links`：解析全仓 `.md` 的相对链接并验证目标存在（不碰 http(s)、锚点、围栏块；只保证目标存在，不保证链对了）。**最容易错的地方**是 markdown 没有转义，`` `[void](...)` `` 这类行内代码与链接同形——第一版因此报了 5 条假断链，现在先剥行内代码再抽取，并有「解析器必须会说 missing」的自检兜底。**两次被本仓规则拦下**：用了 `python3` 却没探测它能执行（`python3_census`）、新检查没同步进 `ci.yml` 的 pin。
+  |  `smoke/34` → `links=45 broken=0 cases=3`；红证：还原那条链接 → 精确报出解析后的错误路径；`smoke/01` 通过
+
 2026-11-29  **彻底清除：删库重建**（用户决定）。改写过 ref 之后，旧对象在 GitHub 上仍可按完整 SHA 取到（已实测），所以真正的清除只有「Support 回收」或「删库重建」两条路。当天选了后者：`gh repo delete` → `gh repo create`（同描述、public、main）→ 重推 `main` 与 **56 个 tag**。**验证**：空仓库里 fetch 改写前的 main 回 `not our ref`，11 月 12 日那次改写的旧 SHA 同样取不到。**代价经实测极小**：删前 stars/forks/watchers/issues/PR/secrets 全为 0，唯一实质损失是当年手工建的 `v0.1.10` release 页（`release.yml` 只有 `contents: read`，不建 release，不会自动重建），已为 `v0.1.55` 补一个。**一处需记住的操作顺序**：建仓后先推 `main`、后推 tag，会让首个 `ci` 跑在「tag 尚未推完」的快照上，`smoke/31` 报「version index names vX.Y.Z but no such tag」——重跑即可，不是缺陷；同时建仓后的首批 tag 推送可能不触发 workflow，删掉该 tag 再推一次即可触发。
   |  `gh api repos/...` 已重建；远端 `main` 与本地一致；56 个 tag 齐；`ci` 重跑 **success**（linux 33 ran / macOS / windows 三 job 全绿）；旧 SHA fetch → `not our ref`
 
