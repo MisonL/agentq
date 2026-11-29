@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.58](https://github.com/MisonL/agentq/releases/tag/v0.1.58)**（2026-11-30）— 第一百一十三类：`install-client.sh` 的一条注释**说反了行为**。它声称「显式空 `AGENTQ_CLIENT_BIN_DIR` 会被拒」，实测空值等于未设置、落到 `~/.local/bin`；真正被拒的只有 `--bin-dir ""`。注释已改正并写明这个区别为什么承重，`AGENTQ_CLIENT_BIN_DIR` 也补进了 usage 与 `clients.md`。
 - **[v0.1.57](https://github.com/MisonL/agentq/releases/tag/v0.1.57)**（2026-11-29）— 第一百一十二类：`--version` **实现了但哪都没写**。它在两份客户端里都有、被设计成可脚本解析（代码注释原话），`--help`、`SKILL.md`、README 却全都提不到；`smoke/05` 验了输出格式、`smoke/12` 验了双端逐字一致，**只缺文档**。已补进两侧 usage 与 `SKILL.md` 的命令面。
 - **[v0.1.56](https://github.com/MisonL/agentq/releases/tag/v0.1.56)**（2026-11-29）— 第一百一十一类：退出码表**漏了三个可达的码**。普查发现客户端会 `return` 出 `255`（ssh 传输故障，**唯一可重试**的一类）与 `127`（本机缺 `iconv`/`base64`），并 `exit 130`（被信号终止），而表里只写了 `42-45`/`124`。`SKILL.md` 与 `CLAUDE.md` 两张表都补齐。
 - **[v0.1.55](https://github.com/MisonL/agentq/releases/tag/v0.1.55)**（2026-11-28）— 第一百一十类：一条**只存在于代码里**的升级前提。队列里有未结束任务时安装器会退 2 拒绝（因为停服务会连带杀掉 pueued 的子进程：systemd 是 `KillMode=control-group`、launchd 没有 `AbandonProcessGroup`），而文档从没写过要先等任务跑完。真机实测确认拒绝是无损的，`install.md` 已补。
@@ -85,6 +86,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-11-30  **注释与行为相反的一处**：`install-client.sh` 里写着「An explicitly empty AGENTQ_CLIENT_BIN_DIR keeps its old shape -- the empty-string refusal」，但 `${VAR:-}` 根本区分不了空串与未设置、`${VAR:+yes}` 两种情况都留空，所以**空的环境变量会静默落回 `~/.local/bin`**；被拒的只有 `--bin-dir ""`。写这条文档时我照抄了注释，实测才发现是反的——**先写文档再验证，验证推翻了文档**。已改正注释、把区别写清（承重的：一个空变量会把东西装到调用方没指定的地方），并把此前完全未记录的 `AGENTQ_CLIENT_BIN_DIR` 补进 usage 与 `clients.md`。**其余 5 个未文档化的 `AGENTQ_*` 经查全是内部 IPC 或测试钩子，正确地不该文档化**（`AGENTQ_ASKPASS_WRAPPER` 是 heredoc 定界符、`AGENTQ_DURABLE_PATH`/`AGENTQ_LOCK_PID`/`AGENTQ_PUEUED_PATH` 是内部 powershell/perl 参数、`AGENTQ_INSTALL_CLIENT_GREP` 是 CLI 正文里的子串）。
+  |  实测：空 `AGENTQ_CLIENT_BIN_DIR` → 装进 `~/.local/bin` 退 0；`AGENTQ_CLIENT_BIN_DIR=<dir>` → 装进该目录；两者同给时 `--bin-dir` 优先且环境变量指定的目录**未被创建**；`--bin-dir ""` → `destination directory cannot be empty`；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 1 failed（3059s）**，唯一失败是 `31-changelog-and-tags` 的「索引有 v0.1.58 但还没打 tag」（同一顺序），补 tag 后转绿
 
 2026-11-29  **`--version` 存在于两份客户端却不可发现**：它被设计成可被脚本解析（代码注释写着「so a script parsing --version had to special-case the platform」，2026-10-21 正是为此把 POSIX 的 `agentq` 与 Windows 的 `agentq.ps1` 对齐成同一行），但 `--help` 的 usage、`SKILL.md` 的命令面、README **一处都没提**——`--help` 里搜 `version` 命中 0。行为侧早有覆盖（`smoke/05` 验 `agentq 0.1.x` + 退出 0、`smoke/12` 验双端逐字一致），**缺的只是"告诉用户它存在以及格式是什么"**。已补：两侧 usage 各加一行，`SKILL.md` 命令面加一行并说明「纯本地、不连 SSH、打印 `<程序名> <版本>`、报的是客户端版本、服务端版本看 `doctor` 的 `agentq=`、`sshp` 没有这个旗标」。用文档旗标普查发现：文档里 18 个旗标实现全有（唯一"缺"的 `--bin-dir` 属 `install-client.sh`）；反向 22 个"实现有文档无"里 21 个是 jq/winget/pueue 的透传旗标，只有 `--version` 是 AgentQ 自己的。
   |  `smoke/01` 通过；`smoke/31` 索引与 tag 一致；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 1 failed（2985s）**，唯一失败仍是 `31-changelog-and-tags` 报「索引有 v0.1.57 但还没打 tag」——同一处**先写索引后打 tag**的顺序，补 tag 后 `index=58`（另有 `34-markdown-links` `links=45 broken=0` 与 `33-skill-copier` `cases=16` 均通过）

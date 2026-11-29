@@ -18,6 +18,13 @@ Install the POSIX AgentQ and sshp clients for the current user.
 
 With --check, verify that both destination clients match the canonical assets
 without creating, replacing, or removing any file.
+
+Environment:
+  AGENTQ_CLIENT_BIN_DIR   Destination directory when --bin-dir is not given;
+                          --bin-dir wins if both are set.  An EMPTY value is
+                          treated as unset and the default (~/.local/bin) is
+                          used; this is NOT the same as `--bin-dir ""`, which
+                          is refused.
 EOF
 }
 
@@ -202,8 +209,17 @@ done
 
 # The $HOME default is resolved only AFTER argv parsing, so `--help` answers
 # without a HOME at all (measured 2026-11-22, Codex review P2: with HOME unset
-# the expansion died with `HOME: unbound variable`, exit 1).  An explicitly
-# empty AGENTQ_CLIENT_BIN_DIR keeps its old shape -- the empty-string refusal.
+# the expansion died with `HOME: unbound variable`, exit 1).
+#
+# An empty AGENTQ_CLIENT_BIN_DIR is NOT refused -- it is treated as unset, and
+# the default directory is used.  This comment claimed the opposite until
+# 2026-11-29; measured that day, `AGENTQ_CLIENT_BIN_DIR="" install-client.sh`
+# installed into `~/.local/bin` and exited 0.  `${VAR:-}` cannot tell "" from
+# unset, and `${VAR:+yes}` leaves `destination_explicit` empty either way, so
+# the empty-string refusal at the explicit-argument check is never reached from
+# the environment.  Only `--bin-dir ""` is refused.  Stated here because the
+# distinction is load-bearing: an empty variable installs somewhere the caller
+# did not name, and a comment that says otherwise is worse than no comment.
 if [ -z "$destination_directory" ]; then
     if [ -n "$destination_explicit" ]; then
         fail 'destination directory cannot be empty'
