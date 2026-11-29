@@ -84,6 +84,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-29  **彻底清除：删库重建**（用户决定）。改写过 ref 之后，旧对象在 GitHub 上仍可按完整 SHA 取到（已实测），所以真正的清除只有「Support 回收」或「删库重建」两条路。当天选了后者：`gh repo delete` → `gh repo create`（同描述、public、main）→ 重推 `main` 与 **56 个 tag**。**验证**：空仓库里 fetch 改写前的 main 回 `not our ref`，11 月 12 日那次改写的旧 SHA 同样取不到。**代价经实测极小**：删前 stars/forks/watchers/issues/PR/secrets 全为 0，唯一实质损失是当年手工建的 `v0.1.10` release 页（`release.yml` 只有 `contents: read`，不建 release，不会自动重建），已为 `v0.1.55` 补一个。**一处需记住的操作顺序**：建仓后先推 `main`、后推 tag，会让首个 `ci` 跑在「tag 尚未推完」的快照上，`smoke/31` 报「version index names vX.Y.Z but no such tag」——重跑即可，不是缺陷；同时建仓后的首批 tag 推送可能不触发 workflow，删掉该 tag 再推一次即可触发。
+  |  `gh api repos/...` 已重建；远端 `main` 与本地一致；56 个 tag 齐；`ci` 重跑 **success**（linux 33 ran / macOS / windows 三 job 全绿）；旧 SHA fetch → `not our ref`
+
 2026-11-29  **把上一次泄漏的教训做成机器规则**（只有 `smoke/` 与文档变化，不动部署资产，不升版本）。那条边界之所以放走一个真实计算机名，是因为它靠**字母大小写**把一个形状排除在外——而大小写不构成「这不是主机名」的任何证据。`smoke/16` 现在对**每一条** `expect silent` 负样本做一次 `grep -qiE` 复查：若它只在**忽略大小写时**命中，就报「excludes … by LETTER CASE alone」。结构性豁免（日期戳标签在日期后无字母、合成任务 id 无日期）两种跑法都不命中，保持安静；靠大小写的豁免立刻红。红证按**历史原状**复现（旧正则 + 旧负样本 → 精确报出那句），还原后全绿。**这条自检的第一版自己踩了 `printf | grep -q` 的 pipefail 陷阱**，被 `smoke/01` 的 `repo_pipes` 当场拦下，改成 here-string。
   |  `smoke/16` → `files=150 rules=7 selftest=calibrated violations=0`；红证：旧正则+旧负样本 → 报 `excludes a lowercase dated name by LETTER CASE alone`；`smoke/01` 通过
 
