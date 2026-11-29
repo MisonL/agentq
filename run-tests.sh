@@ -85,6 +85,20 @@ while IFS= read -r check <&3; do
         printf 'FAIL  %-28s exit=%s\n' "$name" "$status"
         sed 's/^/      /' "$output"
         failures=$((failures + 1))
+    elif grep -qE '^FAIL([ ]|$)' "$output"; then
+        # A check that PRINTS a top-level failure line and then exits 0 is
+        # contradicting itself, and the exit code was the only thing consulted
+        # here -- so the contradiction read as `ok`.  This is the same shape as
+        # the silent-pass arm below, one step louder: the check said something,
+        # and what it said was that it failed.  Measured 2026-11-29: only two
+        # sites in smoke/ print a line starting with `FAIL `, both genuine
+        # failures, so the arm costs nothing today -- it exists for the day a
+        # verdict counter and the exit code stop agreeing.  Anchored at column
+        # zero on purpose: detail lines are printed with `<check>: ...` or
+        # echoed subprocess output, and matching those would fire on every
+        # check that reports the failure of something it tested.
+        printf 'FAIL  %-28s exit=0 but printed a FAIL line: %s\n' "$name" "$(grep -E '^FAIL([ ]|$)' "$output" | head -1)"
+        failures=$((failures + 1))
     elif grep -q 'SKIPPED' "$output"; then
         printf 'SKIP  %-28s %s\n' "$name" "$(grep SKIPPED "$output" | head -1)"
         skipped=$((skipped + 1))

@@ -85,6 +85,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-29  **测试框架自己有个盲区**：`run-tests.sh` 对退出 0 的检查分了四种桶（`SKIP`/`PART`/`NCOV`/空输出按失败），但**「打印了行首 `FAIL` 却退出 0」**没有桶——退出码是当时唯一被采纳的判据，于是自相矛盾会被报成 `ok`。这和"空输出"同类，只是更响：检查确实说了话，而它说的是"我失败了"。已加一条矛盾检测，锚点在第 0 列（细节行一律是 `<check>: …` 或子进程回显，算进来会让每个"报告了被测对象失败"的正常检查全部误报）。**实测误报成本为零**：全仓只有 2 处打印行首 `FAIL `，都是真失败。两个方向都在隔离探针树里对真 `run-tests.sh` 红证过。
+  |  `./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（3972s）**；红证：`FAIL …; exit 0` → `exit=0 but printed a FAIL line`；反证：`PowerShell parse FAILED:` 与缩进的 `  FAIL` 都不误报
+
 2026-11-29  **注入面实测**（只改文档，无代码变更）。`pueue.yml` 的 `shell_command` 是 `/bin/bash -lc '{{ pueue_command_string }}'`，pueue 会把命令串交给 shell 解释，所以"哪些用户输入会进那个串"是个真问题，而文档从没写过边界。实测四个入口：`--label`（含命令替换、分号、换行）退出 0 且**原样保存**、无副作用；`--workdir`（`/tmp; touch …`、`/tmp$(…)`）退 2 且要求路径真实存在；`--task`/`logs` 的 id（`1; …`、`1$(…)`）退 2 `task id must be a non-negative integer`；`remove --label` 返回 `[]`。结论：进 shell 的只有**用户自己提交的命令**，`label`/`workdir` 走 pueue 的参数位。**边界**：证明的是这四个入口，不是"任何输入"。
   |  沙箱实测：7 个注入输入全部无文件产生；合法带空格 workdir（`/tmp/aq space dir`）正常工作
 
