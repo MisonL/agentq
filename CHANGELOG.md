@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.57](https://github.com/MisonL/agentq/releases/tag/v0.1.57)**（2026-11-29）— 第一百一十二类：`--version` **实现了但哪都没写**。它在两份客户端里都有、被设计成可脚本解析（代码注释原话），`--help`、`SKILL.md`、README 却全都提不到；`smoke/05` 验了输出格式、`smoke/12` 验了双端逐字一致，**只缺文档**。已补进两侧 usage 与 `SKILL.md` 的命令面。
 - **[v0.1.56](https://github.com/MisonL/agentq/releases/tag/v0.1.56)**（2026-11-29）— 第一百一十一类：退出码表**漏了三个可达的码**。普查发现客户端会 `return` 出 `255`（ssh 传输故障，**唯一可重试**的一类）与 `127`（本机缺 `iconv`/`base64`），并 `exit 130`（被信号终止），而表里只写了 `42-45`/`124`。`SKILL.md` 与 `CLAUDE.md` 两张表都补齐。
 - **[v0.1.55](https://github.com/MisonL/agentq/releases/tag/v0.1.55)**（2026-11-28）— 第一百一十类：一条**只存在于代码里**的升级前提。队列里有未结束任务时安装器会退 2 拒绝（因为停服务会连带杀掉 pueued 的子进程：systemd 是 `KillMode=control-group`、launchd 没有 `AbandonProcessGroup`），而文档从没写过要先等任务跑完。真机实测确认拒绝是无损的，`install.md` 已补。
 - **[v0.1.54](https://github.com/MisonL/agentq/releases/tag/v0.1.54)**（2026-11-28）— 第一百零八类：真机验收带出来的一处文档措辞。`logs` 超限时服务端写的那行人类可读提示**不会**经客户端转发（客户端只转发 `reason=` 令牌），实测 `logs --tail all` 越界时客户端 stderr 为空、只退 6；`contract.md` 改为按实测描述，并记下三台真机的 0.1.53 验收与**首次跨主机（Windows 客户端 → Linux 服务端）协议证据**。
@@ -84,6 +85,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-11-29  **`--version` 存在于两份客户端却不可发现**：它被设计成可被脚本解析（代码注释写着「so a script parsing --version had to special-case the platform」，2026-10-21 正是为此把 POSIX 的 `agentq` 与 Windows 的 `agentq.ps1` 对齐成同一行），但 `--help` 的 usage、`SKILL.md` 的命令面、README **一处都没提**——`--help` 里搜 `version` 命中 0。行为侧早有覆盖（`smoke/05` 验 `agentq 0.1.x` + 退出 0、`smoke/12` 验双端逐字一致），**缺的只是"告诉用户它存在以及格式是什么"**。已补：两侧 usage 各加一行，`SKILL.md` 命令面加一行并说明「纯本地、不连 SSH、打印 `<程序名> <版本>`、报的是客户端版本、服务端版本看 `doctor` 的 `agentq=`、`sshp` 没有这个旗标」。用文档旗标普查发现：文档里 18 个旗标实现全有（唯一"缺"的 `--bin-dir` 属 `install-client.sh`）；反向 22 个"实现有文档无"里 21 个是 jq/winget/pueue 的透传旗标，只有 `--version` 是 AgentQ 自己的。
+  |  `smoke/01` 通过；`smoke/31` 索引与 tag 一致；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 1 failed（2985s）**，唯一失败仍是 `31-changelog-and-tags` 报「索引有 v0.1.57 但还没打 tag」——同一处**先写索引后打 tag**的顺序，补 tag 后 `index=58`（另有 `34-markdown-links` `links=45 broken=0` 与 `33-skill-copier` `cases=16` 均通过）
 
 2026-11-29  **测试框架自己有个盲区**：`run-tests.sh` 对退出 0 的检查分了四种桶（`SKIP`/`PART`/`NCOV`/空输出按失败），但**「打印了行首 `FAIL` 却退出 0」**没有桶——退出码是当时唯一被采纳的判据，于是自相矛盾会被报成 `ok`。这和"空输出"同类，只是更响：检查确实说了话，而它说的是"我失败了"。已加一条矛盾检测，锚点在第 0 列（细节行一律是 `<check>: …` 或子进程回显，算进来会让每个"报告了被测对象失败"的正常检查全部误报）。**实测误报成本为零**：全仓只有 2 处打印行首 `FAIL `，都是真失败。两个方向都在隔离探针树里对真 `run-tests.sh` 红证过。
   |  `./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（3972s）**；红证：`FAIL …; exit 0` → `exit=0 but printed a FAIL line`；反证：`PowerShell parse FAILED:` 与缩进的 `  FAIL` 都不误报

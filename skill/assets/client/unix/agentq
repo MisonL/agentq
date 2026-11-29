@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.56'
+agentq_client_version='0.1.57'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -855,6 +855,7 @@ Usage:
   $program [--host <ssh-host>] wait <task-id> [--timeout <seconds>]
   $program [--host <ssh-host>] remove <task-id> | --label <label> --confirm
   $program [--host <ssh-host>] doctor [--full]
+  $program --version
 
   doctor starts the pueued service if it is not running; it is NOT read-only.
 

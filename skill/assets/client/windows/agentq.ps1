@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.56"
+$script:ClientVersion = "0.1.57"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -300,6 +300,7 @@ Usage:
   $($script:Program) [--host <ssh-host>] wait <task-id> [--timeout <seconds>]
   $($script:Program) [--host <ssh-host>] remove <task-id> | --label <label> --confirm
   $($script:Program) [--host <ssh-host>] doctor [--full]
+  $($script:Program) --version
 
   doctor starts the pueued service if it is not running; it is NOT read-only.
 
