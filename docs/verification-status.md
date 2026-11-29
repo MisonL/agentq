@@ -257,6 +257,25 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 
 **顺带修掉三处过期计数**：`23`（7→8 例）、`24`（22→26 例）、`33`（14→16 例）。
 
+### 2026-11-29 注入面实测（`label` / `workdir` / 任务 id）
+
+**问题**：`pueue.yml` 的 `shell_command` 是 `/bin/bash -lc '{{ pueue_command_string }}'`，也就是 pueue **会把命令串交给 shell 解释**。于是任何被拼进那个串的用户输入都是注入面。文档从没说过这条边界在哪。
+
+**实测（沙箱，服务端直连）**：把命令替换与分号塞进四个入口，然后查副作用。
+
+| 入口 | 输入 | 结果 |
+|---|---|---|
+| `--label` | `$(touch /tmp/…); touch /tmp/…` | 退出 0，**label 原样保存**，无文件产生 |
+| `--label`（含换行） | `line1\n$(touch /tmp/…)` | 同上，无文件产生 |
+| `--workdir` | `/tmp; touch /tmp/…` | 退 2 `working directory does not exist`，无文件产生 |
+| `--workdir` | `/tmp$(touch /tmp/…)` | 同上 |
+| `--task` / `logs` 的任务 id | `1; touch …`、`1$(touch …)` | 退 2 `task id must be a non-negative integer` |
+| `remove --label` | `$(touch /tmp/…)` | 返回 `[]`（无匹配），无文件产生 |
+
+**结论**：`shell_command` 里被解释的只有**用户自己提交的那条命令**（那是设计意图），`label` 与 `workdir` 是**数据**——它们分别走 `pueue add --label <值>` 与 `--working-directory <值>` 的参数位，从不进入命令串。`workdir` 还额外要求真实存在，所以连"带空格的合法路径"都验证过能正常工作（`/tmp/aq space dir` → `path` 正确）。
+
+**这条的边界也要说清**：它证明的是**这四个入口不能注入**，不证明"任何输入都不能"——服务端还有别的字符串入口（例如 `--tail`），本仓对它们的处理是逐个校验形状（`smoke/02`/`smoke/27` 覆盖），没有做过一次覆盖全部入口的普查。
+
 ### 2026-11-29 新增 `34-markdown-links`
 
 **发现的真缺陷**：`.github/ISSUE_TEMPLATE/feature_request.md` 里那条指向 `skill/SKILL.md` 的链接写成了 `../skill/SKILL.md`。从 `.github/ISSUE_TEMPLATE/` 解析出来是 `.github/skill/SKILL.md`——不存在，所以**用户提 issue 时看到的那个页面上的链接是 404**。此前没有任何规则解析过链接目标：标识规则读内容、格式规则读空白，没人验过 `[...](...)` 指向哪。
