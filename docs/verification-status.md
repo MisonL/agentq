@@ -268,6 +268,32 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-11-30 `smoke/01` 的 `zsh`/`xmllint` 从"在不在"升级为"跑不跑得起来"
+
+`smoke/01` 对 `pwsh` 有一条严谨的可运行性探测（`absent`/`usable`/`unusable` 三态，不可用时不把 7 个 `.ps1` 报成坏的），但对同样被调用的 `zsh` 与 `xmllint` 只用 `command -v` 判存在。**同形缺陷，未踩过不等于不会踩**——`pwsh` 那条正是踩了五次才补的（缓存损坏、四种消息形态）。
+
+**已补**：`probe_tool_state <命令> <探测 argv…>` 给出三态；不可用时不调用该工具、不把资产报红，而是打印「environment fault, not an asset fault」并计一次失败。
+
+**实测两个方向**（PATH 前置假工具）：
+
+| 假工具 | `zsh -n FAILED` / `plist XML FAILED` 命中 | 退出码 | stderr |
+| --- | --- | --- | --- |
+| `zsh` = `exit 3` | **0** | 1 | environment fault |
+| `xmllint` = `exit 4` | **0** | 1 | `xmllint is on PATH but cannot run` |
+
+真工具下 `smoke/01` 仍为 `shell=9 ps1=7 … plist=2`。
+
+### 2026-11-30 `smoke/18` 的变异红证（此前已在脚本注释中提过，补实际运行记录）
+
+检查 18 已经描述过：变异若**整个跳过 `repair_removed_request_records`**，会让合法 crash-window 的 `removed` record 永远不归档。刚才把函数开头改成「有记录时立刻 `return 0`」做红证，实测：
+
+```
+records-contract crashwin: the crash window did not self-heal (records=1 tombstones=1, expected 0/1)
+records-contract checks FAILED: cases=39 failures=13
+```
+
+其中失败 13 项不仅是主路径：所有依赖 `status` 修复入口的案例也一并红——说明这个函数是共享恢复门，不是一个孤立的小步骤。还原后 `cases=39` 通过。
+
 ### 2026-11-30 `smoke/30` 的一条断言此前没有夹具
 
 `sandbox.sh` 的孤儿回收器按**两个条件**定位 pueued：命令行里有本沙箱的 `--config` 路径，**且** `argv[0]` 是 `pueued`。注释里写着第二个条件的理由——「一个只是在命令行里**提到**该路径的 shell 或编辑器不会被匹配」。

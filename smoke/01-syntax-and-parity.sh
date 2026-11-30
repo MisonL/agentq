@@ -112,13 +112,40 @@ if [ -z "$shell_assets" ]; then
     failures=$((failures + 1))
 fi
 
+# The same shape, for the two tools the shell and plist arms call.  `command -v`
+# only proves a name resolves; a binary that is present but dies on startup made
+# its parse failures read as ASSET failures -- that is the pwsh-unusable mistake
+# (four message shapes on record), and it applies identically here.  Recorded as
+# an open item in docs/PLAN.md; this closes it.
+#
+# `zsh -n` on a broken zsh and `xmllint --noout` on a broken xmllint both exit
+# non-zero for EVERY input, so without the probe a broken toolchain reports all
+# nine shell assets (or both plists) as malformed.
+probe_tool_state() { # $1 = command, $2 = probe args... ; echoes absent|usable|unusable
+    command -v "$1" >/dev/null 2>&1 || { printf 'absent'; return 0; }
+    shift
+    if "$@" >/dev/null 2>&1; then printf 'usable'; else printf 'unusable'; fi
+}
+zsh_state=$(probe_tool_state zsh zsh -c 'exit 0')
+xmllint_state=$(probe_tool_state xmllint xmllint --version)
+if [ "$zsh_state" = unusable ]; then
+    printf 'zsh is on PATH but cannot run; the shell assets were NOT parsed by zsh.\n' >&2
+    printf 'This is an environment fault, not an asset fault.\n' >&2
+    failures=$((failures + 1))
+fi
+if [ "$xmllint_state" = unusable ]; then
+    printf 'xmllint is on PATH but cannot run; the .plist assets were NOT validated as XML.\n' >&2
+    printf 'This is an environment fault, not an asset fault.\n' >&2
+    failures=$((failures + 1))
+fi
+
 check_shell() {
     local file=$1
     if ! bash -n "$file"; then
         printf 'bash -n FAILED: %s\n' "${file#"$root"/}" >&2
         failures=$((failures + 1))
     fi
-    if command -v zsh >/dev/null 2>&1; then
+    if [ "$zsh_state" = usable ]; then
         if ! zsh -n "$file"; then
             printf 'zsh -n FAILED: %s\n' "${file#"$root"/}" >&2
             failures=$((failures + 1))
@@ -1018,7 +1045,7 @@ plist_count=0
 plist_summary=0
 while IFS= read -r file; do
     plist_count=$((plist_count + 1))
-    if command -v xmllint >/dev/null 2>&1; then
+    if [ "$xmllint_state" = usable ]; then
         if ! xmllint --noout "$file" 2>&1; then
             printf 'plist XML FAILED: %s\n' "${file#"$root"/}" >&2
             failures=$((failures + 1))
@@ -4709,6 +4736,76 @@ if ! grep -qx 'zz_planted_uncalled_helper' <<<"$(awk "$unused_fn_prog" "$unused_
     failures=$((failures + 1))
 fi
 rm -f "$unused_fn_selftest"
+
+# --- POSIX assets must not use the bash-only `[[ ... ]]` ----------------------
+# Every shell asset under skill/assets/ ships as `#!/bin/sh`.  On Debian/Ubuntu
+# that is dash, where `[[` is not syntax at all: `[[ -f x ]]` runs the command
+# `[[` ("not found", 127) and the conditional silently takes the wrong branch.
+# Neither `bash -n` nor `zsh -n` can see this -- both ACCEPT `[[` -- so the parse
+# arm is blind to it by construction, and the `dash -n` arm only rejects it where
+# a real dash is installed (CI's ubuntu job), never on a macOS dev box.
+#
+# Open item in docs/PLAN.md until 2026-11-30 ("[[ ... ]] 的用法落在所有 POSIX 静态锁
+# 之外").  Measured that day: zero occurrences, so the rule is preventive -- and
+# it carries its own calibration, because a construct-level detector that
+# quietly stops matching reads exactly like a clean tree (the same reason the
+# no-call-site rule carries one).
+#
+# `[[:space:]]` and friends are POSIX CHARACTER CLASSES inside `[ ]`, not `[[`,
+# and the assets use them heavily; the awk test requires `[[` followed by
+# whitespace, which a class opener never is.  Comments are stripped first --
+# several of them discuss `[[` by name.
+posix_bracket_selftest=$(mktemp)
+printf '%s\n' '#!/bin/sh' 'if [[ -f /tmp/x ]]; then :; fi' 'case x in [[:space:]]) ;; esac' >"$posix_bracket_selftest"
+posix_bracket_probe=$(
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            line = $0
+            sub(/[[:space:]]+#.*$/, "", line)
+            if (line ~ /\[\[[[:space:]]/) { print FNR }
+        }
+    ' "$posix_bracket_selftest"
+)
+if [ "$posix_bracket_probe" != 2 ]; then
+    printf 'shell asset FAILED (the POSIX [[ ]] rule named line(s) [%s] in a 3-line fixture whose only real [[ is on line 2 and whose line 3 is a [[:space:]] class; the detector itself is broken)\n' \
+        "$posix_bracket_probe" >&2
+    failures=$((failures + 1))
+fi
+rm -f "$posix_bracket_selftest"
+
+posix_bracket_count=0
+while IFS= read -r posix_bracket_asset; do
+    [ -n "$posix_bracket_asset" ] || continue
+    # `shell_assets` deliberately includes every shell (its shebang rule is
+    # "interpreter ends in sh"), so bash/xbash assets are in the list and `[[`
+    # is LEGAL there.  This rule is about `/bin/sh` only -- keep the filter
+    # here rather than narrowing the shared list, which other rules need whole.
+    [ "$(head -1 "$posix_bracket_asset" 2>/dev/null)" = '#!/bin/sh' ] || continue
+    posix_bracket_count=$((posix_bracket_count + 1))
+    posix_bracket_hits=$(
+        awk '
+            /^[[:space:]]*#/ { next }
+            {
+                line = $0
+                sub(/[[:space:]]+#.*$/, "", line)
+                if (line ~ /\[\[[[:space:]]/) { print FNR }
+            }
+        ' "$posix_bracket_asset"
+    )
+    if [ -n "$posix_bracket_hits" ]; then
+        printf 'shell asset FAILED (%s uses the bash-only [[ ... ]] on line(s) %s; these assets ship as #!/bin/sh and dash treats [[ as a missing command)\n' \
+            "${posix_bracket_asset#"$root"/}" "$(printf '%s' "$posix_bracket_hits" | tr '\n' ' ')" >&2
+        failures=$((failures + 1))
+    fi
+done <<POSIX_BRACKET_ASSETS
+$shell_assets
+POSIX_BRACKET_ASSETS
+if [ "$posix_bracket_count" -lt 5 ]; then
+    printf 'shell asset FAILED (the POSIX [[ ]] rule scanned %s shell asset(s), expected at least 5; the enumeration drifted and this rule is not looking at the assets)\n' \
+        "$posix_bracket_count" >&2
+    failures=$((failures + 1))
+fi
 
 # Every asset must belong to a kind that some rule above parses.  The kinds are
 # extension-based (.ps1/.cmd/.plist/.yml/.service) plus "first line names a

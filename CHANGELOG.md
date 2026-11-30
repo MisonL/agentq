@@ -87,6 +87,15 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-30  **`smoke/01` 新增 `posix_bracket` 规则**，补上 `docs/PLAN.md` 里同一条的第二个子项：`[[ ... ]]` 此前落在**所有** POSIX 静态锁之外。`bash -n` 与 `zsh -n` 都接受 `[[`，`dash -n` 只在装了真 dash 的 CI ubuntu job 上才拒——所以 macOS 开发机上这条完全没有防线。规则只扫 `#!/bin/sh` 资产（`shell_assets` 以「解释器以 sh 结尾」枚举，**bash 资产也在内**，`[[` 在那里合法；第一版因此误报了 `client/windows/sshp.bash`，已按 shebang 精确过滤），剥注释后要求 `[[` 后跟空白（`[[:space:]]` 一类 POSIX 字符类不误判），带校准自检与「至少扫到 5 个资产」的下限门。
+  |  红证：往 `client/unix/sshp` 插一行 `if [[ -n "$HOME" ]]` → 报 `on line(s) 3` 并退非零；还原转绿；注释里的 `[[` 不误报；校准自检对夹具恰好报第 2 行；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（4503s）**
+
+2026-11-30  **`smoke/01` 对 `zsh`/`xmllint` 只探存在、不探可运行**（`docs/PLAN.md` 记了很久的未修项）。同形缺陷在 `pwsh` 上已经踩过**五次**（启动缓存损坏、四种消息形态），当时的修法是三态探测 + 不把资产报成坏的；`zsh -n` 与 `xmllint --noout` 在坏工具上对**每一个**输入都退非零，所以没有这条探测时会一次报出全部 9 个 shell 资产或 2 个 plist 是坏的——把环境故障说成资产问题。已补 `probe_tool_state`（absent/usable/unusable）并接进两处调用点。**只改检查，不改资产**。
+  |  假 zsh（`exit 3`）：`zsh -n FAILED` 命中 **0**、`exit=1`、点名 environment fault；假 xmllint 同理命中 0；真工具下 `shell=9 ps1=7 plist=2` 通过
+
+2026-11-30  **`smoke/18` 补实际变异运行记录**（此前只有脚本注释的陈述）。把 `repair_removed_request_records` 改成「有记录时立刻 `return 0`」，模拟整个跳过 crash-window 修复扫描；检查报 `crashwin: ... (records=1 tombstones=1, expected 0/1)`，整条检查 **13 个断言**失败。还原后 `cases=39` 通过。
+  |  变异报红 `cases=39 failures=13`；还原 `cases=39` 通过
+
 2026-11-30  **`smoke/30` 的一条断言没有夹具**。`sandbox.sh` 的孤儿回收器按**两个**条件定位 pueued（命令行含本沙箱 `--config` 路径、**且** `argv[0]` 是 `pueued`），注释写明了第二个条件的理由，但**没有任何用例验它**：把 `$2 ~ /pueued$/` 删掉后 `30` 仍全绿（`cases=23 innocent=spared`），因为既有诱饵 `sleep 300 --not-a-daemon` 根本不含配置路径——它被放过是因为第一个条件不满足，不是因为第二个条件生效。已补诱饵 `vim <本沙箱 config 路径>`（含路径、`argv[0]` 非 pueued）必须被放过，`cases=24`；同一个变异随即报红。
   |  新夹具常态通过（`cases=24`）；变异 `$2 ~ /pueued$/` 删除后报 `down KILLED pid … which only MENTIONS the config path`；还原后转绿；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（4328s）**
 

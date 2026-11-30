@@ -1074,9 +1074,23 @@ HIT（`-ne` 不分大小写）；`{"probed_at":"<epoch>"}` 同样（`[int64]::Tr
    （`replace_wrapper`），收紧后不回滚；若用户原本是 0755、或其下 `~/.local/share` 被别的
    工具共享，这是可见副作用。改法是「只建不收紧」或「记录原模式、回滚恢复」，属于安装策略
    决定（收紧本身是安全意图），交 owner 定。
-5. **`smoke/01` 另有两条检查质量问题未修**：`zsh`/`xmllint` 只探「在不在 PATH 上」、
-   不探「跑不跑得起来」（与 `pwsh-unusable` 同形，但还没踩过）；`[[ ... ]]` 的用法落在所有
-   POSIX 静态锁之外（当前 9 个 shell 资产都是 `#!/bin/sh`，`[[ ]]` 在 dash 上是运行时错误）。
+5. **`smoke/01` 的两条检查质量问题——第一条 2026-11-30 已修，第二条仍开放**：
+   - **[已修] `zsh`/`xmllint` 只探「在不在 PATH 上」**，不探「跑不跑得起来」，与 `pwsh-unusable`
+     同形。已按 pwsh 的形态补 `probe_tool_state`（absent/usable/unusable）：不可用时**不跑**该
+     工具、**不把资产报成坏的**，而是点名环境故障并计一次失败。实测（PATH 前置一个 `exit 3`
+     的假 zsh）：`zsh -n FAILED` 命中 **0** 次、`exit=1`、stderr 给出 environment fault；假
+     xmllint 同理，`plist XML FAILED` 命中 0 次。**"还没踩过"正是最该防的**——这个 bug 在
+     pwsh 上踩了五次才补（缓存损坏、四种消息形态）。
+   - **[已修 2026-11-30] `[[ ... ]]` 的用法落在所有 POSIX 静态锁之外**。`smoke/01` 新增
+     `posix_bracket` 规则：只扫 `#!/bin/sh` 资产（`shell_assets` 的 shebang 规则是「解释器以
+     sh 结尾」，**bash 资产也在其中**，而 `[[` 在 bash 里合法——第一版就因此误报了
+     `client/windows/sshp.bash`，已按 shebang 精确过滤）；剥注释后要求 `[[` 后跟空白，所以
+     `[[:space:]]` 这类 POSIX 字符类不会被误判。**带校准自检**：一个 3 行夹具里第 2 行是真
+     `[[`、第 3 行是 `[[:space:]]`，探测必须恰好报第 2 行，否则规则自己报「detector is
+     broken」。另有下限门（扫到的 `#!/bin/sh` 资产少于 5 个即失败），防枚举漂移后空转。
+     **红证**：往 `client/unix/sshp` 插一行 `if [[ -n "$HOME" ]]; then :; fi` → 报
+     `uses the bash-only [[ ... ]] on line(s) 3` 并退非零；还原后转绿；只在注释里写 `[[`
+     不误报。
 
 **审查做法本身的两条**：① 7 个 Claude agent 全部跑在**独立 worktree**里（历史教训：提示里写
 「只读」挡不住 `cat >`，曾有审查 agent 把 222 KB 资产截成 0 字节）；② 每条发现都由我在主
