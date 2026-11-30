@@ -87,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-30  **三台真机对齐到 0.1.58**（只改文档记录，无代码变更）。Linux 服务端、macOS 服务端（跨 49 个版本的路径）与 Windows 客户端全部升级：Linux 的 177 request / 235 日志全保、`no-residue`、systemd active；macOS `INSTALLER_EXIT=0`、`shared_secret`/`state.json.gz`/`task_logs` 齐全；Windows `ClientVersion = "0.1.58"`。升级后跨主机 `submit` → `wait` → `logs`（`0.1.58-ok`）→ `remove` → tombstone 全通，**并在真机上验了刚补文档的 `agentq --version`（输出 `agentq 0.1.58`）**——这条正好给 0.1.57 补的文档做了一次真机对照。
+  |  三台 `agentq_version='0.1.58'`；`doctor` 报 `agentq=0.1.58` + `systemd_user_service=active`；跨主机链 5 步全通；暂存文件三台全清
+
 2026-11-30  **注释与行为相反的一处**：`install-client.sh` 里写着「An explicitly empty AGENTQ_CLIENT_BIN_DIR keeps its old shape -- the empty-string refusal」，但 `${VAR:-}` 根本区分不了空串与未设置、`${VAR:+yes}` 两种情况都留空，所以**空的环境变量会静默落回 `~/.local/bin`**；被拒的只有 `--bin-dir ""`。写这条文档时我照抄了注释，实测才发现是反的——**先写文档再验证，验证推翻了文档**。已改正注释、把区别写清（承重的：一个空变量会把东西装到调用方没指定的地方），并把此前完全未记录的 `AGENTQ_CLIENT_BIN_DIR` 补进 usage 与 `clients.md`。**其余 5 个未文档化的 `AGENTQ_*` 经查全是内部 IPC 或测试钩子，正确地不该文档化**（`AGENTQ_ASKPASS_WRAPPER` 是 heredoc 定界符、`AGENTQ_DURABLE_PATH`/`AGENTQ_LOCK_PID`/`AGENTQ_PUEUED_PATH` 是内部 powershell/perl 参数、`AGENTQ_INSTALL_CLIENT_GREP` 是 CLI 正文里的子串）。
   |  实测：空 `AGENTQ_CLIENT_BIN_DIR` → 装进 `~/.local/bin` 退 0；`AGENTQ_CLIENT_BIN_DIR=<dir>` → 装进该目录；两者同给时 `--bin-dir` 优先且环境变量指定的目录**未被创建**；`--bin-dir ""` → `destination directory cannot be empty`；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 1 failed（3059s）**，唯一失败是 `31-changelog-and-tags` 的「索引有 v0.1.58 但还没打 tag」（同一顺序），补 tag 后转绿
 
