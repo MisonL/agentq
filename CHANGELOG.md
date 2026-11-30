@@ -87,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-30  **`smoke/08` 的 argv 分类器对整类违规失明**。它证明服务端从不把文件路径当位置参数交给 jq（Windows 上会 `Could not open file`），但 `--args` 豁免跨调用泄漏了：内层扫描从**全局下标 0** 起算而不是从**本次调用**起算，于是夹具自己那条带 `--args` 的 submit 用例把之后所有绝对路径都豁免掉。实测 `i=41/48/51/77` 处 `args_mode_at` 恒为 `11`。红证：把 `jq -e FILTER < "$path"` 改成 `... "$path"`（10 次调用受影响、argv 里确认是绝对路径位置参数）后检查仍报 `path_arguments=0`。修法：记录每次调用起点、内层从起点扫、`--args` 位置改为局部变量。
+  |  修复后同一份变异 argv 报 **10 处违规**；未变异的真实服务端仍 `path_arguments=0`（`jq_argv=581`）；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（3573s）**
+
 2026-11-30  **三台真机对齐到 0.1.58**（只改文档记录，无代码变更）。Linux 服务端、macOS 服务端（跨 49 个版本的路径）与 Windows 客户端全部升级：Linux 的 177 request / 235 日志全保、`no-residue`、systemd active；macOS `INSTALLER_EXIT=0`、`shared_secret`/`state.json.gz`/`task_logs` 齐全；Windows `ClientVersion = "0.1.58"`。升级后跨主机 `submit` → `wait` → `logs`（`0.1.58-ok`）→ `remove` → tombstone 全通，**并在真机上验了刚补文档的 `agentq --version`（输出 `agentq 0.1.58`）**——这条正好给 0.1.57 补的文档做了一次真机对照。
   |  三台 `agentq_version='0.1.58'`；`doctor` 报 `agentq=0.1.58` + `systemd_user_service=active`；跨主机链 5 步全通；暂存文件三台全清
 

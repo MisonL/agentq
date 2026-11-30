@@ -268,6 +268,19 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-11-30 `smoke/08` 的 argv 分类器曾经看不见违规
+
+**问题**：`08-jq-path-arguments` 的作用是证明服务端从不把文件路径当**位置参数**交给 jq（Windows 上那会让 jq 收到未转换的 POSIX 路径并 `Could not open file`）。它的分类器把记录下来的 argv 逐参数走一遍，用 `--args` 做豁免——但豁免状态是**跨调用泄漏**的。
+
+**取证（2026-11-30）**：把 `jq -e FILTER < "$json_path"` 改成 `jq -e FILTER "$json_path"` 后，检查仍报 `path_arguments=0`；把记录下来的 argv 存下来离线看，那 10 次调用的形状确实是 `['-e', FILTER, '/private/…json']`，**绝对路径就在位置参数上**。根因有两层：
+
+1. 内层扫描把 `--args` 的位置赋给了**外层**的 `args_mode_at`；
+2. 更根本的是内层扫描从**全局下标 0** 开始，而不是从**本次调用**的开头，于是夹具自己那条 submit 用例（带 `--args`，全局下标 11）把之后**所有**绝对路径都豁免了。实测 `i=41/48/51/77` 处 `args_mode_at` 恒为 `11`。
+
+**修法**：记录每次调用的起始下标，内层扫描从那里开始；`--args` 位置改为本次行走的局部变量。**两个方向都验过**：同一份变异 argv 现在报出 10 处违规；未变异的真实服务端仍是 `path_arguments=0`（`jq_argv=581`）。
+
+**这条为什么重要**：`08` 是本项目里唯一从"服务端实际发出的 argv"这一侧守护 Windows 路径转换的检查。它此前对**整类**违规失明，而不是对某个边角情形失明——中间那次 2026-10-06 的 `--args` 修复只解决了"误报"，没解决"漏报"。
+
 ### 2026-11-29 注入面实测（`label` / `workdir` / 任务 id）
 
 **问题**：`pueue.yml` 的 `shell_command` 是 `/bin/bash -lc '{{ pueue_command_string }}'`，也就是 pueue **会把命令串交给 shell 解释**。于是任何被拼进那个串的用户输入都是注入面。文档从没说过这条边界在哪。

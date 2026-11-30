@@ -206,9 +206,22 @@ for chunk in invocations:
 
 violations = []
 args_mode_at = None
+# Where the CURRENT invocation begins.  The per-argument walk below starts here,
+# not at 0: starting at 0 let it find an `--args` belonging to an EARLIER
+# invocation and exempt every absolute path that followed, across the whole
+# recording.  Measured 2026-11-30 -- the fixture's own submit case records an
+# `--args` at global index 11, and a mutation turning
+# `jq -e FILTER < "$path"` into `jq -e FILTER "$path"` (10 affected calls,
+# absolute-path argv verified in the recording) still reported
+# path_arguments=0.  The outer loop never re-entered `args_mode_at` because the
+# reset at each boundary was immediately overwritten by that earlier index.
+invocation_start = 0
 for i, arg in enumerate(args):
     if i in boundaries:
         args_mode_at = None
+    # A boundary marks the END of an invocation, so the one containing i starts
+    # at the boundary preceding it.
+    invocation_start = max([b for b in boundaries if b <= i], default=0)
     if not arg.startswith("/"):
         continue
     # Every absolute-path positional argument is a violation.  Two narrower
@@ -229,7 +242,18 @@ for i, arg in enumerate(args):
     # violations when this check was mutation-tested.
     consumed_until = -1
     role = None  # "value" for --arg/--argjson, "filename" for file options
-    k = 0
+    # Local to this walk: an --args seen here must not escape to later noise.
+    local_mode_at = None
+    # The walk below must report `--args` to THIS argument only.  It used to
+    # assign the outer `args_mode_at`, so an `--args` in an earlier invocation
+    # exempted every later absolute path in the whole recording -- which is
+    # exactly what the fixture's own submit case produces.  Measured
+    # 2026-11-30: `args_mode_at` sat at 11 for arguments at index 41, 48, 51
+    # and 77, and a mutation that turned `jq -e FILTER < "$path"` into
+    # `jq -e FILTER "$path"` (10 affected calls, absolute-path argv confirmed
+    # in the recording) still reported path_arguments=0.
+    local_mode_at = None
+    k = invocation_start
     while k < i:
         tok = args[k]
         if k > consumed_until:
@@ -256,11 +280,11 @@ for i, arg in enumerate(args):
                 # '--args' on this file is empty), and the fixture's `-- true`
                 # (no absolute-path argument) was the only reason the gap stayed
                 # invisible.  Everything from the first --args onward is exempt.
-                args_mode_at = k
+                local_mode_at = k
                 role = "positional-string"
                 break
         k += 1
-    if args_mode_at is not None and i > args_mode_at:
+    if local_mode_at is not None and i > local_mode_at:
         continue
     if consumed_until >= i and role in ("value", "filename"):
         continue
