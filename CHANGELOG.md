@@ -87,6 +87,12 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-11-30  **`smoke/30` 的一条断言没有夹具**。`sandbox.sh` 的孤儿回收器按**两个**条件定位 pueued（命令行含本沙箱 `--config` 路径、**且** `argv[0]` 是 `pueued`），注释写明了第二个条件的理由，但**没有任何用例验它**：把 `$2 ~ /pueued$/` 删掉后 `30` 仍全绿（`cases=23 innocent=spared`），因为既有诱饵 `sleep 300 --not-a-daemon` 根本不含配置路径——它被放过是因为第一个条件不满足，不是因为第二个条件生效。已补诱饵 `vim <本沙箱 config 路径>`（含路径、`argv[0]` 非 pueued）必须被放过，`cases=24`；同一个变异随即报红。
+  |  新夹具常态通过（`cases=24`）；变异 `$2 ~ /pueued$/` 删除后报 `down KILLED pid … which only MENTIONS the config path`；还原后转绿；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（4328s）**
+
+2026-11-30  **`smoke/07` 补变异红证**（只改文档）。普查 34 个检查里有几个有红证记载：28 有、6 无，而 `07-client-transport` 是唯一**既无自检、又无负样本、也无变异记载**的一条——它守的却是客户端核心职责（退出码跨真实 ssh 传输不被篡改）。变异 `exit "$mutation_status"` → `exit 0`，`07` 报 `an unknown task id over ssh exited 0, expected 2`，还原后转绿。**顺带记下一个陷阱**：`07` 在沙箱外输出 `SKIPPED (needs AGENTQ_SMOKE_HOME …)` 并退 0，**沙箱外跑它得到的绿不是证据**；我第一次变异就只看到 SKIPPED。
+  |  沙箱内变异 → 报红；还原 → `exit=0/1/2/3/5 not_started=ok queued_removed=5`；`smoke/31` 通过
+
 2026-11-30  **`smoke/08` 的 argv 分类器对整类违规失明**。它证明服务端从不把文件路径当位置参数交给 jq（Windows 上会 `Could not open file`），但 `--args` 豁免跨调用泄漏了：内层扫描从**全局下标 0** 起算而不是从**本次调用**起算，于是夹具自己那条带 `--args` 的 submit 用例把之后所有绝对路径都豁免掉。实测 `i=41/48/51/77` 处 `args_mode_at` 恒为 `11`。红证：把 `jq -e FILTER < "$path"` 改成 `... "$path"`（10 次调用受影响、argv 里确认是绝对路径位置参数）后检查仍报 `path_arguments=0`。修法：记录每次调用起点、内层从起点扫、`--args` 位置改为局部变量。
   |  修复后同一份变异 argv 报 **10 处违规**；未变异的真实服务端仍 `path_arguments=0`（`jq_argv=581`）；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（3573s）**
 

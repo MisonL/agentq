@@ -227,6 +227,28 @@ if [ "$premise_ok" = true ]; then
         failures=$((failures + 1))
     fi
 
+    # --- a non-daemon whose command line MENTIONS this sandbox's config -----
+    # The locator matches on two things: the config path AND argv[0] being
+    # `pueued`.  This case pins the second one.  Without it, dropping the
+    # `$2 ~ /pueued$/` predicate still passed every case here -- the innocent
+    # decoy above does not mention the config path at all, so it stayed
+    # "spared" for the wrong reason, and the comment claiming that "a shell or
+    # editor whose command line merely MENTIONS the path is not matched" had no
+    # fixture behind it.  Measured 2026-11-30: that mutation was green.
+    cases=$((cases + 1))
+    sb_talk="$work/path-mention"
+    pid_talk=$(forge "vim $(config_for "$sb_talk")")
+    decoys="$decoys $pid_talk"
+    mkdir -p "$sb_talk/home/.agentq/runtime"
+    mark_owned "$sb_talk"
+    sleep 0.3
+    AGENTQ_SANDBOX_ROOT="$sb_talk" "$sandbox" down >"$work/down-talk.out" 2>&1 || true
+    if ! alive "$pid_talk"; then
+        printf 'sandbox-daemon-reaper: down KILLED pid %s, which only MENTIONS the config path in its argv; the locator must require argv[0] to be pueued, not just the path\n' \
+            "$pid_talk" >&2
+        failures=$((failures + 1))
+    fi
+
     # --- a pueued on a DIFFERENT config path --------------------------------
     # The locator matches the config path, so a sandbox must never reach into a
     # sibling sandbox or another developer's runtime.

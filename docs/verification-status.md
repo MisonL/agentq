@@ -268,6 +268,34 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-11-30 `smoke/30` 的一条断言此前没有夹具
+
+`sandbox.sh` 的孤儿回收器按**两个条件**定位 pueued：命令行里有本沙箱的 `--config` 路径，**且** `argv[0]` 是 `pueued`。注释里写着第二个条件的理由——「一个只是在命令行里**提到**该路径的 shell 或编辑器不会被匹配」。
+
+**实测：那句话没有夹具。** 把 `$2 ~ /pueued$/` 从谓词里删掉，`30` 仍然全绿（`cases=23 innocent=spared`）——因为既有诱饵 `sleep 300 --not-a-daemon` **根本不含配置路径**，它被放过是因为第一个条件不满足，不是因为第二个条件生效。**一条断言在两个条件里只被验到一个，看起来却是绿的。**
+
+**修法**：加一个诱饵 `vim <本沙箱的 config 路径>`（命令行含路径、`argv[0]` 不是 pueued），必须被放过。加上后 `cases=24`，同一个变异立刻报红：
+
+```
+sandbox-daemon-reaper: down KILLED pid 59681, which only MENTIONS the config path
+```
+
+还原后转绿。
+
+### 2026-11-30 `smoke/07` 的变异红证（此前无记载）
+
+普查「哪些检查有红证记载」时，`07-client-transport` 是唯一**既无自检、又无负样本、也无变异记载**的一条，而它守护的正是客户端的核心职责：退出码跨越真实 ssh 传输后不被篡改。
+
+**变异**：把 mutation 分发路径的 `exit "$mutation_status"` 改成 `exit 0`（客户端对未知任务 id 也报成功）。**结果**：`07` 报红
+
+```
+an unknown task id over ssh exited 0, expected 2
+```
+
+还原后立即转绿（`exit=0/1/2/3/5 not_started=ok queued_removed=5`）。
+
+**注意**：`07` 在没有 `AGENTQ_SMOKE_HOME` 时输出 `SKIPPED (needs AGENTQ_SMOKE_HOME with a real pueue)` 并以 0 退出——所以**在沙箱外跑它得到的绿不是证据**。这条变异必须先进沙箱才有效，我第一次就踩了：在沙箱外变异后只看到 SKIPPED。
+
 ### 2026-11-30 `smoke/08` 的 argv 分类器曾经看不见违规
 
 **问题**：`08-jq-path-arguments` 的作用是证明服务端从不把文件路径当**位置参数**交给 jq（Windows 上那会让 jq 收到未转换的 POSIX 路径并 `Could not open file`）。它的分类器把记录下来的 argv 逐参数走一遍，用 `--args` 做豁免——但豁免状态是**跨调用泄漏**的。
