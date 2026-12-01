@@ -301,7 +301,7 @@ jobs:
           # rewritten the runner's PATH.  The windows job is exactly where they
           # must be exercised: the guard is what keeps them safe, and a guard
           # that is only ever exercised off Windows is a guard nobody runs.
-          for check in 12-ps-client-contract 13-ps-installer-contract 20-ps-native-argv-roundtrip 22-launcher-contract 23-durable-move-contract 25-ps-client-installer-contract 35-client-differential; do
+          for check in 12-ps-client-contract 13-ps-installer-contract 20-ps-native-argv-roundtrip 22-launcher-contract 23-durable-move-contract 25-ps-client-installer-contract; do
             log="smoke-$check.log"
             status=0
             "./smoke/$check.sh" >"$log" 2>&1 || status=$?

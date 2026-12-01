@@ -14,6 +14,15 @@
 # and neither client emits it -- the server does.  Comparing prose would report
 # every wording choice as a regression.
 #
+# This check does NOT run in CI's windows job, and that is deliberate.  The
+# Windows client probes its ssh with `-V` before using it; a `#!/bin/sh` stub is
+# launchable from Git Bash and from pwsh on Linux/macOS but NOT by a native
+# Windows process.  There the PowerShell client never reaches ssh while the
+# POSIX client does, so every valid input reports as a divergence -- measured on
+# run 46589562288: 20 false divergences, all shaped "POSIX sent the request to
+# ssh=1, PowerShell=0".  That is the fixture failing, not the twins disagreeing.
+# smoke/01's ci_pin carries the matching exemption, with the same reason.
+#
 # The ssh binary is a stub in BOTH cases: this is about local validation, and a
 # real ssh would turn every case into a network test.  The stub exits 0 with
 # empty stdout, so cases that PASS local validation go on to fail JSON

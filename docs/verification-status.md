@@ -268,6 +268,16 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-01 `smoke/35` 第一次上 CI 就红了——是夹具，不是 twins
+
+提交后 CI 的 **windows** job 报 20 处不一致，全部形如 `POSIX sent the request to ssh=1, PowerShell=0`。**但那些输入全是合法的**。
+
+**原因**：Windows 客户端在用 ssh 之前会先以 `-V` 探测它可不可启动。`#!/bin/sh` 桩在 POSIX 与 Linux/macOS 上的 pwsh 里能启动，**原生 Windows 进程启动不了**。于是 PowerShell 客户端根本走不到 ssh，而 Git Bash 下的 POSIX 客户端走到了——「谁被调用」这个判据把**夹具的失败**报成了 twins 的分歧。
+
+**处置**：`35` 不进 windows job，`smoke/01` 的 `ci_pin` 相应加一条豁免并写明理由（豁免必须有理由，否则下一次会有人把它当成「已覆盖」）。检查自己的注释里也写了一遍。
+
+**仍然是缺口**：因此 `35` 在原生 Windows 上**没有**跑过两个客户端的差分——那里只由 `smoke/12`/`20`/`25` 覆盖 PowerShell 侧。**如实记为边界，不声称已覆盖。**
+
 ### 2026-12-01 新增 `smoke/35-client-differential`
 
 `CLAUDE.md` 声明「两份客户端对同一输入必须给同一答案」，但除 `smoke/12` 覆盖了部分数值变量外，**没有一条检查按输入表比对两个实现**。新增 `35` 做的是纯差分：同一 argv / 同一环境变量分别喂给 POSIX 与 PowerShell 客户端，**只比退出码**。

@@ -1781,7 +1781,17 @@ running = sorted(loop.group(1).split())
 # gate refuses any log containing SKIPPED -- so adding it there would fail
 # the job for its own honest skip line.  It is the one documented
 # exemption; an unexplained membership difference is the reportable case.
-exempt = {"19-sshp-contract"}
+#
+# The differential check is the second exemption, for a different reason: it
+# compares the two clients BY RUNNING BOTH against one shared ssh stub, and the
+# Windows client probes its stub with `-V` before use.  A `#!/bin/sh` stub can be
+# launched on POSIX and under pwsh on Linux/macOS, but not by Windows -- so on the
+# windows runner the PowerShell client never reaches ssh while the POSIX client
+# under Git Bash does, and every valid input reports as a divergence.  Measured
+# on run 46589562288: 20 false divergences, all shaped "POSIX sent the request to
+# ssh=1, PowerShell=0".  That is the fixture, not the twins.  The check still
+# runs in the linux and macos jobs, where both clients can launch the same stub.
+exempt = {"19-sshp-contract", "35-client-differential"}
 # A COMMENT merely naming the variable (smoke/01 documents its skip states)
 # is not a check that honours it.  The shape that counts is a DOLLAR-prefixed
 # expansion -- braced or bare -- the form a command or assignment reads.

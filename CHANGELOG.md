@@ -87,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-01  **`smoke/35` 首次上 CI 在 windows job 报 20 处假分歧**（已修）。全部形如 `POSIX sent the request to ssh=1, PowerShell=0`，而那些输入**全是合法的**——原因是 Windows 客户端用 ssh 前会先以 `-V` 探它可不可启动，`#!/bin/sh` 桩在原生 Windows 进程里启动不了，于是 PowerShell 侧根本走不到 ssh。**是夹具失败，不是 twins 分歧。** 已把 `35` 移出 windows job，`smoke/01` 的 `ci_pin` 加带理由的豁免，检查自身注释也写明。**如实记为边界**：原生 Windows 上没有跑过两个客户端的差分。
+  |  `smoke/35` → `cases=109 twins=agree mutation-proof=tail-leading-zero`；`smoke/01` → passed（pin 与 windows 循环一致）；`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（4221s）**
+
 2026-12-01  **新增 `smoke/35-client-differential`**：按输入表比对两份客户端，只比退出码（消息文本两端有意不同，比文本会把每处措辞报成回归）。109 个用例覆盖 7 个数值变量的边界与前导零、`--tail` 十种形状、`AGENTQ_REMOTE_PLATFORM` 大小写、request id 首字符与长度、task id 形状；每个变量分派到**真正读取它的子命令**（`AGENTQ_WAIT_TIMEOUT` 只在 `wait` 路径读）。已进 `ci.yml` 的 `expected_checks`（现 35 项）。
   |  `smoke/35` → `cases=109 twins=agree pwsh=probed mutation-proof=tail-leading-zero`；**判据曾错**：只比退出码时五次变异全部报绿，因为 POSIX 转发 `--tail 007` 后 JSON 校验失败退 2、PowerShell 本地拒绝也退 2——**同码反行为**；加「ssh 是否被调用」作第二判据后同一变异报出 4 处不一致
 
