@@ -268,6 +268,33 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-01 新增 `smoke/35-client-differential`
+
+`CLAUDE.md` 声明「两份客户端对同一输入必须给同一答案」，但除 `smoke/12` 覆盖了部分数值变量外，**没有一条检查按输入表比对两个实现**。新增 `35` 做的是纯差分：同一 argv / 同一环境变量分别喂给 POSIX 与 PowerShell 客户端，**只比退出码**。
+
+**比退出码而不比消息**：消息文本是给人看的、两端有意不同（POSIX 写 `of at most 2147483647`，PowerShell 写 `positive 32-bit integer`），`reason=` 才是机读契约且由服务端产生。比文本会把每一处措辞选择都报成回归。
+
+**覆盖面（109 个用例）**：7 个数值环境变量的 `0/007/2^31/2^31+1/11 位/-1/+5/前后空格/abc/空`；`--tail` 的 `0/00/000/007/2^31/20 位/-1/all/ALL/空`；`AGENTQ_REMOTE_PLATFORM` 的大小写（PowerShell 的 `switch` 不分大小写、POSIX 的 `case` 分，2026-10-21 真踩过）；request id 的首字符与长度；task id 的形状。
+
+**每个变量分派到真正读取它的子命令**——`AGENTQ_WAIT_TIMEOUT` 只在 `wait` 路径上读，拿 `status` 去探测等于没测。
+
+#### 变异红证：先失败，改判据后才成功
+
+第一版**只比退出码**，没有红证——五次在 PowerShell 侧制造分歧全部保持绿（`AGENTQ_WAIT_TIMEOUT` 的守卫有三处独立副本）。
+
+第六次换了方向：放宽 **POSIX** 的 `--tail` 校验器让它接受前导零。**仍然绿**，但原因更有意思——POSIX 客户端把 `--tail 007` **转发给了 ssh**，桩的空回复让 JSON 校验失败（退 2）；PowerShell 在本地就拒绝了（退 2）。**同一个退出码，相反的行为**。而「谁做了校验」正是 `CLAUDE.md` 声明的那条契约。
+
+所以 `run_case` 加了第二个判据：**ssh 到底有没有被调用**（桩被调用时写一个标记文件）。同一个变异随即报红：
+
+```
+--tail [0]  POSIX sent the request to ssh=1, PowerShell=0
+--tail [00] / [000] / [007] 同上 —— 4 of 109 disagree
+```
+
+摘要行从 `mutation-proof=absent` 改为 `mutation-proof=tail-leading-zero`。
+
+**这条改动的价值不在检查本身，而在它暴露的判据缺陷**：只比退出码的差分，会把「两个客户端在不同层次上给出同一个码」当成一致。
+
 ### 2026-11-30 `smoke/01` 的 `zsh`/`xmllint` 从"在不在"升级为"跑不跑得起来"
 
 `smoke/01` 对 `pwsh` 有一条严谨的可运行性探测（`absent`/`usable`/`unusable` 三态，不可用时不把 7 个 `.ps1` 报成坏的），但对同样被调用的 `zsh` 与 `xmllint` 只用 `command -v` 判存在。**同形缺陷，未踩过不等于不会踩**——`pwsh` 那条正是踩了五次才补的（缓存损坏、四种消息形态）。
@@ -625,7 +652,7 @@ AGENTQ_SMOKE_HOME=/tmp/aqsb/home/.agentq ./run-tests.sh
 - `nohup …` 会改变信号处置：`nohup` 把 SIGHUP 设为 ignore，而被 ignore 的处置无法再被
   trap，`28` 的 **SIGHUP 用例**据此失败（同日单独复测：`SIGHUP did not stop the client
   (exit 255, expected 130)`）；同日一次 `nohup script …` 的全量里 05 红即属上一条。
-- 普通调用则 31 项全绿：`PASS checks: 31 ran, 0 skipped, 0 partial, 0 failed`（2555s）。
+- 普通调用则 31 项全绿：`PASS checks: 31 ran, 0 skipped, 0 partial, 0 failed`（2555s）。**这是当时的规模，不是现状**——检查数只增不减（2026-12-01 为 35 项，`ci.yml` 的 `expected_checks` 与 `smoke/*.sh` 数量一致，由 `smoke/01` 的 `ci_pin` 规则钉住）。把这里的 31 当成“应该看到多少项”会让人以为少了 4 条。
 
 手动搭建的等价步骤：
 

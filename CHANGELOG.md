@@ -87,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-01  **新增 `smoke/35-client-differential`**：按输入表比对两份客户端，只比退出码（消息文本两端有意不同，比文本会把每处措辞报成回归）。109 个用例覆盖 7 个数值变量的边界与前导零、`--tail` 十种形状、`AGENTQ_REMOTE_PLATFORM` 大小写、request id 首字符与长度、task id 形状；每个变量分派到**真正读取它的子命令**（`AGENTQ_WAIT_TIMEOUT` 只在 `wait` 路径读）。已进 `ci.yml` 的 `expected_checks`（现 35 项）。
+  |  `smoke/35` → `cases=109 twins=agree pwsh=probed mutation-proof=tail-leading-zero`；**判据曾错**：只比退出码时五次变异全部报绿，因为 POSIX 转发 `--tail 007` 后 JSON 校验失败退 2、PowerShell 本地拒绝也退 2——**同码反行为**；加「ssh 是否被调用」作第二判据后同一变异报出 4 处不一致
+
 2026-11-30  **`smoke/01` 新增 `posix_bracket` 规则**，补上 `docs/PLAN.md` 里同一条的第二个子项：`[[ ... ]]` 此前落在**所有** POSIX 静态锁之外。`bash -n` 与 `zsh -n` 都接受 `[[`，`dash -n` 只在装了真 dash 的 CI ubuntu job 上才拒——所以 macOS 开发机上这条完全没有防线。规则只扫 `#!/bin/sh` 资产（`shell_assets` 以「解释器以 sh 结尾」枚举，**bash 资产也在内**，`[[` 在那里合法；第一版因此误报了 `client/windows/sshp.bash`，已按 shebang 精确过滤），剥注释后要求 `[[` 后跟空白（`[[:space:]]` 一类 POSIX 字符类不误判），带校准自检与「至少扫到 5 个资产」的下限门。
   |  红证：往 `client/unix/sshp` 插一行 `if [[ -n "$HOME" ]]` → 报 `on line(s) 3` 并退非零；还原转绿；注释里的 `[[` 不误报；校准自检对夹具恰好报第 2 行；`./run-tests.sh` → **34 ran, 0 skipped, 0 partial, 0 failed（4503s）**
 
