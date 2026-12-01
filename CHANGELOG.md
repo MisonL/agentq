@@ -87,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-01  **修 npm 复制器的旧文件残留**：`bin/agentq-skill.js` 复制时只写当前 30 个文件、从不删旧版本留下的；`smoke/33` 的头部虽把 "an install that never removes them" 记为缺陷，但当时只给 `--check` 加了 extras 报告，**复制路径本身一直没修**。实测种入 `OLD-README.md` 与 `assets/unix/obsolete-asset.sh` 后复制，两者都残留、目录变 32 个文件。已补：复制后只遍历目标目录、只删常规文件、不跟随符号链接（遇到即 fail），逐条打印 `removed obsolete file:`。
+  |  修复版 `smoke/33` → `cases=18` 通过；换回 HEAD 旧版报 **3 个失败**（残留/未出声/与 skill/ 不一致）；剪枝安全门（复制前必须已有 `SKILL.md`）红证：移回复制后报「新目录的用户文件被删」；`node --check` 通过；`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（4262s）**
+
 2026-12-01  **`smoke/35` 首次上 CI 在 windows job 报 20 处假分歧**（已修）。全部形如 `POSIX sent the request to ssh=1, PowerShell=0`，而那些输入**全是合法的**——原因是 Windows 客户端用 ssh 前会先以 `-V` 探它可不可启动，`#!/bin/sh` 桩在原生 Windows 进程里启动不了，于是 PowerShell 侧根本走不到 ssh。**是夹具失败，不是 twins 分歧。** 已把 `35` 移出 windows job，`smoke/01` 的 `ci_pin` 加带理由的豁免，检查自身注释也写明。**如实记为边界**：原生 Windows 上没有跑过两个客户端的差分。
   |  `smoke/35` → `cases=109 twins=agree mutation-proof=tail-leading-zero`；`smoke/01` → passed（pin 与 windows 循环一致）；`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（4221s）**
 

@@ -268,6 +268,20 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-01 npm 复制器真的会留下旧版本文件（已修）
+
+`bin/agentq-skill.js` 是唯一会被 `npx agentq-skill` 执行的文件。`smoke/33` 的头部评论早就把「an install that never removes them」列为审计发现的缺陷，但当时的**修法只是给 `--check` 加了 extras 报告**——复制本身仍然只写当前 30 个文件，从不删除。
+
+**实测**：在目标目录种一个 `OLD-README.md` 和一个 `assets/unix/obsolete-asset.sh`，跑一次复制——两个文件都还在，目录变成 32 个文件，而 `--check` 会报 drift（但普通用户装完不会跑 `--check`）。
+
+**修法**：复制完成后，只遍历目标目录、只删**常规文件**、**不跟随符号链接**（遇到符号链接直接 fail），删掉不属于本包的路径，并且每删一条就打印 `removed obsolete file: <相对路径>`——用户目录里的删除不能静默。
+
+**注意**：`--dest` 指向的是 **Skill 目录本身**（根下直接是 `SKILL.md`/`assets/`），不是仓库里的 `skill/` 子目录。我第一版剪枝就写错了一层，把 `destination/skill` 当根，导致复制器报 `packaged path is outside skill/`。
+
+**红证**：把复制器换回 HEAD 版本，`33` 报 3 个失败（残留存在、删除未出声、目录与 `skill/` 不一致）；恢复修复版转绿。
+
+**但第一版剪枝会造成数据丢失**：它在复制**之后**才判断目标是不是 Skill 目录——而复制本身已经写入 `SKILL.md`，判断必然为真。实测 `--dest` 指向一个带 `my-notes.txt` 的新目录，那个文件被静默删除。已加安全门：只在**复制前**目标根下已经有常规 `SKILL.md` 时才剪枝（全新目录没有旧文件可删，错误目录没有 `SKILL.md`，两者都跳过）。两向实测：新目录 31 文件、用户文件保留；旧 Skill 目录过期文件被清理。红证：把门移回复制之后，`33` 报 `an install into a NEW directory deleted a file that was not part of the package`。最终 `cases=18`。
+
 ### 2026-12-01 `smoke/35` 第一次上 CI 就红了——是夹具，不是 twins
 
 提交后 CI 的 **windows** job 报 20 处不一致，全部形如 `POSIX sent the request to ssh=1, PowerShell=0`。**但那些输入全是合法的**。

@@ -139,6 +139,59 @@ if [ "$state" -ne 0 ]; then
     failures=$((failures + 1))
 fi
 
+# --- 3b. a NEW install removes files left by an OLDER version -------------
+# `--check` has named extras since 2026-11-27, and the check-33 header called
+# "an install that never removes them" a defect -- but the copier itself STILL
+# did not remove them: it only wrote the current 30 files, so a file deleted
+# from a later Skill release stayed in the global directory forever.  Measured
+# 2026-12-01: planting a stale root file and a stale file in assets/unix/
+# survived a copy, and the destination then had 32 files while the package had
+# 30.  An ordinary user never runs --check after installing, so the residue was
+# permanent.  Cover the copy path, not just the read-only drift report.
+cases=$((cases + 1))
+: >"$dest/OLD-README.md"
+: >"$dest/assets/unix/obsolete-asset.sh"
+state=0
+node "$copier" --dest "$dest" >"$work/prune.out" 2>"$work/prune.err" || state=$?
+if [ "$state" -ne 0 ]; then
+    note "a copy over a stale destination exited $state: $(head -2 "$work/prune.err" | tr '\n' '|')"
+    failures=$((failures + 1))
+fi
+if [ -e "$dest/OLD-README.md" ] || [ -e "$dest/assets/unix/obsolete-asset.sh" ]; then
+    note "a new install left files from an older version behind (root and/or nested)"
+    failures=$((failures + 1))
+fi
+if ! grep -q 'removed obsolete file' "$work/prune.err"; then
+    note "the cleanup deleted the stale files but did not SAY so; a silent delete in the user's Skill directory is not acceptable"
+    failures=$((failures + 1))
+fi
+# And the destination must still be exactly the package after cleanup.
+if [ -n "$(diff -rq "$root/skill" "$dest" 2>&1)" ]; then
+    note "after pruning stale files the destination no longer matches skill/"
+    failures=$((failures + 1))
+fi
+
+# --- 3c. pruning must NEVER touch a directory that is not already a Skill ---
+# The prune added for 3b deletes regular files, so a mistyped --dest pointing at
+# HOME or a project root would be DATA LOSS.  A brand-new destination has no old
+# files to remove anyway; gate pruning on a SKILL.md that exists BEFORE the copy
+# (checking after the copy would always be true, since the copy writes it).
+# Measured 2026-12-01: the first version checked after the copy and silently
+# deleted an unrelated file in the destination.
+cases=$((cases + 1))
+fresh="$work/fresh-dest"
+mkdir -p "$fresh"
+: >"$fresh/my-notes.txt"
+node "$copier" --dest "$fresh" >/dev/null 2>&1 || true
+if [ ! -e "$fresh/my-notes.txt" ]; then
+    note "an install into a NEW directory deleted a file that was not part of the package"
+    failures=$((failures + 1))
+fi
+if [ ! -f "$fresh/SKILL.md" ]; then
+    note "the safety gate stopped the COPY as well as the prune"
+    failures=$((failures + 1))
+fi
+
 # --- 4. each drift shape is NAMED, not merely counted ---------------------
 expect_drift() { # $1=label $2=expected substring $3=setup command
     cases=$((cases + 1))

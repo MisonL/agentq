@@ -262,6 +262,22 @@ function main(argv) {
     return 1;
   }
 
+  // SAFETY GATE.  Pruning deletes regular files in the destination tree, so a
+  // mistyped `--dest` (a HOME, a project root) must never turn into data loss.
+  // Only prune a directory that ALREADY looks like a previously installed Skill
+  // -- i.e. it has a regular SKILL.md at its root BEFORE this copy.  A brand-new
+  // destination has no old files to remove anyway, and a wrong destination has
+  // no SKILL.md, so both correctly skip pruning.  Measured 2026-12-01: without
+  // this gate a --dest pointing at a directory with an unrelated file deleted
+  // that file.
+  const skillMarker = path.join(destination, 'SKILL.md');
+  let pruneAllowed = false;
+  try {
+    pruneAllowed = fs.lstatSync(skillMarker).isFile();
+  } catch (error) {
+    if (error.code !== 'ENOENT') fail('cannot inspect ' + skillMarker + ': ' + error.message);
+  }
+
   for (const file of files) {
     const target = destinationPath(destination, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -270,6 +286,45 @@ function main(argv) {
     // byte-identical after a copy.
     fs.copyFileSync(path.join(packageRoot, file), target);
   }
+  // Remove files LEFT OVER from an older Skill version.  The loop above only
+  // writes the current 30 files; without this, a file deleted from a later
+  // release stays in the global Skill directory forever, and `--check` reports
+  // it as drift -- but nobody runs --check automatically after a copy.  Measured
+  // 2026-12-01: planting OLD-README.md and an obsolete asset in the destination
+  // survived a copy and only `agentq-skill --check` noticed them.
+  //
+  // Safety: walk only the subtree this package OWNS (`skill/`), never follow a
+  // symlink, and only unlink REGULAR files not present in this package.  The
+  // destination leaf itself is already rejected if it is a symlink; nested
+  // symlinks get the same treatment here so a planted link cannot make us delete
+  // something outside the Skill directory.
+  const packagedRelative = new Set(files.map((file) => file.slice(SKILL_PREFIX.length)));
+  const prune = (absolute, relative) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(absolute, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      fail('cannot inspect ' + absolute + ': ' + error.message);
+    }
+    for (const entry of entries) {
+      const childRelative = relative === '' ? entry.name : relative + '/' + entry.name;
+      const childAbsolute = path.join(absolute, entry.name);
+      if (entry.isSymbolicLink()) {
+        fail('refusing to prune a symlink in the Skill directory: ' + childAbsolute);
+      }
+      if (entry.isDirectory()) {
+        prune(childAbsolute, childRelative);
+      } else if (entry.isFile() && !packagedRelative.has(childRelative)) {
+        fs.unlinkSync(childAbsolute);
+        if (!quiet) {
+          process.stderr.write(PROGRAM + ': removed obsolete file: ' + childRelative + '\n');
+        }
+      }
+    }
+  };
+  if (pruneAllowed) prune(destination, '');
+
   for (const file of EXECUTABLE) fs.chmodSync(destinationPath(destination, file), 0o755);
 
   // The canonical pair is the package's own hard invariant; re-checking it here
