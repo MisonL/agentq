@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.62](https://github.com/MisonL/agentq/releases/tag/v0.1.62)**（2026-12-02）— 发布卫生：`v0.1.61` 的 tag 指向的提交漏了版本索引行，其 release 校验因此失败；不重写已推送的 tag，改为以 0.1.62 重新过门。（代码与 0.1.61 相同。）
 - **[v0.1.61](https://github.com/MisonL/agentq/releases/tag/v0.1.61)**（2026-12-02）— **破坏性变更**：`lookup`/`remove` 在「记录的实例绑定与当前可见任务不一致」时由 `2/protocol_error` 改为 `6/unavailable`，与 `wait`/`logs`/`status --task` 统一；`doctor` 新增 `records=`/`tombstones=`。
 - **[v0.1.60](https://github.com/MisonL/agentq/releases/tag/v0.1.60)**（2026-12-02）— 第一百一十五类：**0.1.59 的修复本身是错的**。它把每个 askpass 文件都拿去 `Process.Start` 启动，而 CreateProcess 跑不了 `#!/bin/sh`；真机上的 MSYS ssh 却能跑，于是**误拒了能工作的配置**——CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」全被拦在凭据守卫、从未到达 ssh。改为读头两字节、`#!` 开头豁免探测，只对非 shebang 文件真实启动。
 - **[v0.1.59](https://github.com/MisonL/agentq/releases/tag/v0.1.59)**（2026-12-02）— 第一百一十四类：`AGENTQ_ASKPASS` 不可启动时**两端给不同答案**。POSIX 有 `[ -x ]` 守卫本地退 2、不调 ssh；Windows 只检查「是常规非重解析文件」，于是放行把请求交给了 ssh。实测同一配置：POSIX 退 2 且 ssh 未被调用、Windows 退 2 但 **ssh 已被调用**（那个 2 来自空回复的 JSON 校验，凭据从未被校验）——**同码反行为**。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害参数、三流重定向、关闭 stdin、10 秒预算）。
@@ -89,6 +90,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-02  **0.1.62 —— 修正发布门禁**。`v0.1.61` 的 tag 指向的提交里，CHANGELOG 的版本索引行没有真正写进去（插入脚本只断言了锚点唯一、没断言插入结果存在，于是打印成功而内容缺失），发布校验报 `tag v0.1.61 has no version-index line`。按「不重写已推送引用」的规则不移动该 tag，改为切 0.1.62 重新过门；代码与 0.1.61 相同。
+  |  ./run-tests.sh → 35 ran，唯一红是 `31`（tag 尚未创建，预期）；打 tag 后 `31` 报 index=63 tags=63 转绿
 
 2026-12-02  **0.1.61 —— 破坏性变更：`lookup`/`remove` 的实例绑定失败改答 `6`**。同一条件（记录里的 `task_created_at` 与当前可见任务不一致）此前给两个答案：`wait`/`logs`/`status --task` 答 `6/unavailable`，`lookup`/`remove` 答 `2/protocol_error`——而 `2` 在契约里意味着「改参数」，可这里参数是对的、错的是**存储的元数据**。现统一为 `6` 且带 `{"state":"unavailable"}` 体（此前 `2` 连 JSON 都没有）。调用方若把这两个命令的 `2` 当成「参数错」处理，需要改为按 `6` 处理。同时 `doctor` 新增 `records=`/`tombstones=`：未 `remove` 的任务记录**不设过期**（删它会破坏 `submit` 幂等，重试可能重复执行命令），所以把规模公开出来而不是悄悄回收。
   |  `smoke/26` 新增 W6b（五条命令同一答案，旧服务端 5 个失败 / 新服务端通过）；`doctor` 计数与磁盘实测一致
