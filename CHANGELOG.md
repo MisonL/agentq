@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.64](https://github.com/MisonL/agentq/releases/tag/v0.1.64)**（2026-12-03）— 修三处三方不一致：服务端逐次校验 `--label`（`--label agentq:x --label ok` 曾绕过保留前缀）；两个客户端不再为**显式空**的 `--request-id` 自动生成；PowerShell 拒绝非 ASCII 的命令/选项词（开尔文符号曾被折叠成 `k` 而执行）。
 - **[v0.1.63](https://github.com/MisonL/agentq/releases/tag/v0.1.63)**（2026-12-03）— **修 0.1.61 引入的回归**：`mark_request_removed` 的恢复分支里 `exit $?` 写成了独立语句，导致该分支无条件以 **0 + 空 stdout** 退出；同时 `removing` 记录的绑定不可信不再折成 `2`，背景收敛改为跳过。
 - **[v0.1.62](https://github.com/MisonL/agentq/releases/tag/v0.1.62)**（2026-12-02）— 发布卫生：`v0.1.61` 的 tag 指向的提交漏了版本索引行，其 release 校验因此失败；不重写已推送的 tag，改为以 0.1.62 重新过门。（代码与 0.1.61 相同。）
 - **[v0.1.61](https://github.com/MisonL/agentq/releases/tag/v0.1.61)**（2026-12-02）— **破坏性变更**：`lookup`/`remove` 在「记录的实例绑定与当前可见任务不一致」时由 `2/protocol_error` 改为 `6/unavailable`，与 `wait`/`logs`/`status --task` 统一；`doctor` 新增 `records=`/`tombstones=`。
@@ -91,6 +92,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-03  **0.1.64 —— 三处三方不一致**。① 服务端只校验**最后一个** `--label`（`label=$2` 覆盖），所以 `--label agentq:x --label ok` 被接受（实测 exit 0、任务建成），而两份客户端逐次拒绝——绕过客户端直接 ssh 就能植入保留前缀。现逐次校验。② 两个客户端对**显式空** `--request-id ""` 自动生成并转发，服务端却拒绝空值：同一 argv 在客户端是「生成」、在服务端是「非法」。现只有**缺省**该参数才生成。③ PowerShell 的 `switch`/`-eq` 折叠 Unicode 大小写，`loo` + U+212A + `up` 会被当成 `lookup` 执行，而 POSIX 按字节比较直接拒绝；现两侧都拒绝非 ASCII 的命令词与选项词。
+  |  `smoke/03` 与 `smoke/35` 各加用例并对旧版本红证（旧服务端 exit 0 建任务；旧 PS 客户端 `2 of 113 disagree`）
 
 2026-12-03  **0.1.63 —— 修 0.1.61 引入的静默成功回归**。`mark_request_removed` 的恢复分支（另一个读进程已把记录收敛成 `removed`）里，我把 `fail` 拆成了「响应 + `exit $?`」，而 `exit $?` 是**独立语句**、无条件执行：该分支于是以 **0 + 空 stdout** 退出，调用方看到 JSON 校验失败，而 `remove --label` 会把它记成失败项。已改成 `if` 块。同时 `removing` 记录的「绑定不可信」不再折成 `2`：背景收敛（从 `ensure_daemon` 进入，会影响**每条**命令）改为**跳过**该记录，让真正被问到的命令自己作答——`lookup` 给 `4/removing`、`remove` 与 `status --task` 给 `6/unavailable`。
   |  `smoke/26` 新增 W6c/W6d（旧服务端：lookup 2≠4、status 2≠6、remove 2≠6、W6d 退 0 空体），新版 cases=162 全过

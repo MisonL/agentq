@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.63"
+$script:ClientVersion = "0.1.64"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -3749,14 +3749,29 @@ if ($position -ge $arguments.Count) {
 
 $operation = $arguments[$position]
 $position += 1
+# PowerShell's `switch` and `-eq` fold case, and that folding is not ASCII-only:
+# `loo<U+212A>up` matches "lookup" and --wor<U+212A>dir -eq "--workdir" is True,
+# while [StringComparison]::OrdinalIgnoreCase (correctly) says False (measured
+# 2026-12-03).  POSIX `case` compares bytes, so the same argv is an unknown
+# command there and was accepted here -- one input, two answers.  Option and
+# command words are ASCII by definition, so a non-ASCII one is rejected before
+# it can be folded into a match.
+if ([regex]::IsMatch($operation, '[^\x00-\x7F]')) {
+    Stop-AgentQ "unknown command: $operation"
+}
 switch ($operation) {
     "submit" {
         $workdir = ""
         $label = "command"
         $requestId = ""
+        $requestIdGiven = $false
         $stdinScript = $false
         $commandStart = -1
         while ($position -lt $arguments.Count) {
+            $optionToken = $arguments[$position]
+            if ($optionToken.StartsWith("-") -and [regex]::IsMatch($optionToken, '[^\x00-\x7F]')) {
+                Stop-AgentQ "unknown submit option: $optionToken"
+            }
             switch ($arguments[$position]) {
                 "--workdir" {
                     if (($position + 1) -ge $arguments.Count) {
@@ -3786,6 +3801,7 @@ switch ($operation) {
                     if (($position + 1) -ge $arguments.Count) {
                         Stop-AgentQ "--request-id requires a value"
                     }
+                    $requestIdGiven = $true
                     $requestId = $arguments[$position + 1]
                     $position += 2
                     continue
@@ -3824,7 +3840,7 @@ switch ($operation) {
                 Stop-AgentQ "submit requires a command after --, or --stdin-script with the script on standard input"
             }
         }
-        if ([string]::IsNullOrEmpty($requestId)) {
+        if ([string]::IsNullOrEmpty($requestId) -and !$requestIdGiven) {
             # IsNullOrEmpty, not IsNullOrWhiteSpace: same reasoning as workdir
             # above -- POSIX tests `[ -z ]` so `--request-id ' '` falls through
             # to Test-RequestId and fails, while IsNullOrWhiteSpace silently

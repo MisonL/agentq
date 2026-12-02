@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.63'
+agentq_client_version='0.1.64'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -4805,6 +4805,7 @@ case "$operation" in
         workdir=''
         label='command'
         request_id=''
+        request_id_given=false
         stdin_script=false
         while [ "$#" -gt 0 ]; do
             # Fold only the option token; the value is read from $2 verbatim.
@@ -4841,6 +4842,7 @@ case "$operation" in
                 --request-id)
                     [ "$#" -ge 2 ] || fail '--request-id requires a value'
                     request_id=$2
+                    request_id_given=true
                     shift 2
                     ;;
                 --stdin-script)
@@ -4876,7 +4878,12 @@ case "$operation" in
         else
             [ "$#" -gt 0 ] || fail 'submit requires a command after --, or --stdin-script with the script on standard input'
         fi
-        if [ -z "$request_id" ]; then
+        # Only an ABSENT --request-id is generated.  An explicit `--request-id ""`
+        # used to be silently replaced with a fresh id here, while the server
+        # rejects an empty one -- the same argv meant "generate" on the client
+        # and "invalid" on the server (noted 2026-12-03).  Falling through lets
+        # is_request_id below report the server's own message.
+        if [ -z "$request_id" ] && [ "${request_id_given:-false}" = false ]; then
             request_id=$(generate_request_id)
         fi
         is_request_id "$request_id" || fail '--request-id must be 16-128 ASCII letters, numbers, dots, underscores, or hyphens and start with a letter or number'

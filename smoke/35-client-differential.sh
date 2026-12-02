@@ -192,6 +192,25 @@ for value in 0 1 007 2147483648 -1 abc ''; do
     run_case "task-id [${value}]" -- logs "$value"
 done
 
+# --- non-ASCII command and option words (2026-12-03) -----------------------
+# PowerShell's `switch`/`-eq` fold Unicode case: the Kelvin sign U+212A folds to
+# `k`, so `loo<U+212A>up` matched "lookup" and `--wor<U+212A>dir` matched
+# "--workdir" there while POSIX `case` compares bytes and rejected both -- the
+# same argv got two answers, and on the Windows side it was silently executed as
+# a documented command.  Built here with printf so the literal never sits in the
+# file (smoke/16 scans for host-shaped text; this is a Unicode test vector, not
+# an address, but a raw U+212A in the source is unreadable in a diff anyway).
+kelvin=$(printf '\342\204\252')
+run_case "kelvin command word" -- "loo${kelvin}up"
+run_case "kelvin option word" -- submit "--wor${kelvin}dir" /tmp -- true
+
+# --- an EXPLICIT empty --request-id (2026-12-03) ---------------------------
+# Both clients generated a fresh id when the flag was given an empty value,
+# while the server rejects an empty one: the same argv meant "generate" on the
+# client and "invalid" on the server.  Only an ABSENT flag may be generated now.
+run_case "explicit empty request-id" -- submit --workdir /tmp --request-id "" -- true
+run_case "absent request-id still generates" -- submit --workdir /tmp -- true
+
 # The table must actually be large, or a shrunken loop reads as agreement.
 if [ "$cases" -lt 80 ]; then
     printf 'client-differential: only %s case(s) ran (expected at least 80); the table shrank\n' "$cases" >&2

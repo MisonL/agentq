@@ -1730,6 +1730,26 @@ grep -q 'reason=protocol_error' "$work/reserved.err" || {
         "$(tail -1 "$work/reserved.err")" >&2
     exit 1
 }
+
+# The LAST --label used to be the only one validated (`label=$2` overwrites), so
+# `--label agentq:x --label ok` passed HERE while both clients reject the first
+# occurrence -- measured 2026-12-03: exit 0, task created.  A caller that skips
+# the clients (plain ssh, which the contract allows) could plant a reserved
+# label.  Every occurrence is checked now.
+repeat_submit_status=0
+repeat_submit_out=$("$server" submit --workdir "$work" --label 'agentq:reserved-probe' \
+    --label 'not-reserved' --request-id "${request_id}-resv2" -- sh -c true 2>"$work/reserved-repeat.err") ||
+    repeat_submit_status=$?
+if [ "$repeat_submit_status" -ne 2 ]; then
+    printf 'submit accepted a reserved label because a LATER --label replaced it (exit %s): %s\n' \
+        "$repeat_submit_status" "$(head -c 200 <<<"$repeat_submit_out")" >&2
+    exit 1
+fi
+grep -q 'reserved prefix agentq:' "$work/reserved-repeat.err" || {
+    printf 'the repeated-label rejection did not name the reason: %s\n' \
+        "$(head -1 "$work/reserved-repeat.err")" >&2
+    exit 1
+}
 reserved_remove_status=0
 "$server" remove --label 'agentq:reserved-probe' --confirm 2>"$work/reserved-rm.err" >/dev/null || reserved_remove_status=$?
 if [ "$reserved_remove_status" -ne 2 ]; then
