@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.59"
+$script:ClientVersion = "0.1.60"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -721,34 +721,66 @@ function Resolve-CredentialSource {
         #
         # `$($program)` rather than `$program:` -- a colon there would parse as
         # a drive-qualified variable.
-        $askPassProbeError = $null
-        $askPassProbe = $null
+        # A SHEBANG script is exempt from the launch probe.  CreateProcess
+        # (which is what this probe uses) cannot run a `#!/bin/sh` file, but the
+        # ssh that actually executes askpass may well be able to: CLAUDE.md
+        # records a real-host measurement on Git Bash's MSYS ssh 9.9p1 where a
+        # shebang script "can execute normally", while `cmd.exe /c helper.cmd`
+        # fails.  So probing such a file would answer the NATIVE-OpenSSH
+        # question and false-reject a configuration that works.  Measured
+        # 2026-12-02 on the CI windows job: without this exemption, smoke/12's
+        # two well-formed askpass cases (plain and space, both shebang scripts)
+        # were refused before ssh and the job went red -- the probe rejecting a
+        # working setup, which is worse than the late 255 it was meant to
+        # prevent.  Only files that are not shebang scripts are launched, which
+        # is exactly the shape the divergence was about.
+        $askPassIsShebang = $false
         try {
-            $askPassInfo = [System.Diagnostics.ProcessStartInfo]::new()
-            $askPassInfo.FileName = [System.IO.Path]::GetFullPath($program)
-            $askPassInfo.Arguments = '"AgentQ launch probe"'
-            $askPassInfo.UseShellExecute = $false
-            $askPassInfo.CreateNoWindow = $true
-            $askPassInfo.RedirectStandardOutput = $true
-            $askPassInfo.RedirectStandardError = $true
-            # stdin must be a CLOSED pipe, not this process's stdin: an askpass
-            # wrapper that reads to EOF would otherwise block until the budget
-            # fires and a perfectly launchable program would be refused.  Same
-            # measured hazard as the AGENTQ_SSH probe.
-            $askPassInfo.RedirectStandardInput = $true
-            $askPassProbe = [System.Diagnostics.Process]::Start($askPassInfo)
-            [void]$askPassProbe.StandardOutput.ReadToEndAsync()
-            [void]$askPassProbe.StandardError.ReadToEndAsync()
-            $askPassProbe.StandardInput.Close()
-            if (!$askPassProbe.WaitForExit(10000)) {
-                try { $askPassProbe.Kill() } catch { }
-                throw [System.TimeoutException]::new("did not exit within 10s")
+            $probeBytes = New-Object byte[] 2
+            $probeStream = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($program))
+            try {
+                $read = $probeStream.Read($probeBytes, 0, 2)
+                if (($read -eq 2) -and ($probeBytes[0] -eq 0x23) -and ($probeBytes[1] -eq 0x21)) {
+                    $askPassIsShebang = $true
+                }
+            } finally {
+                $probeStream.Dispose()
             }
         } catch {
-            if (($null -ne $askPassProbe) -and (!$askPassProbe.HasExited)) {
-                try { $askPassProbe.Kill() } catch { }
+            # Unreadable here is not fatal: the launch probe below reports it
+            # through Stop-Credential with the real reason.
+            $askPassIsShebang = $false
+        }
+        $askPassProbeError = $null
+        $askPassProbe = $null
+        if (!$askPassIsShebang) {
+            try {
+                $askPassInfo = [System.Diagnostics.ProcessStartInfo]::new()
+                $askPassInfo.FileName = [System.IO.Path]::GetFullPath($program)
+                $askPassInfo.Arguments = '"AgentQ launch probe"'
+                $askPassInfo.UseShellExecute = $false
+                $askPassInfo.CreateNoWindow = $true
+                $askPassInfo.RedirectStandardOutput = $true
+                $askPassInfo.RedirectStandardError = $true
+                # stdin must be a CLOSED pipe, not this process's stdin: an askpass
+                # wrapper that reads to EOF would otherwise block until the budget
+                # fires and a perfectly launchable program would be refused.  Same
+                # measured hazard as the AGENTQ_SSH probe.
+                $askPassInfo.RedirectStandardInput = $true
+                $askPassProbe = [System.Diagnostics.Process]::Start($askPassInfo)
+                [void]$askPassProbe.StandardOutput.ReadToEndAsync()
+                [void]$askPassProbe.StandardError.ReadToEndAsync()
+                $askPassProbe.StandardInput.Close()
+                if (!$askPassProbe.WaitForExit(10000)) {
+                    try { $askPassProbe.Kill() } catch { }
+                    throw [System.TimeoutException]::new("did not exit within 10s")
+                }
+            } catch {
+                if (($null -ne $askPassProbe) -and (!$askPassProbe.HasExited)) {
+                    try { $askPassProbe.Kill() } catch { }
+                }
+                $askPassProbeError = $_.Exception.Message
             }
-            $askPassProbeError = $_.Exception.Message
         }
         if ($null -ne $askPassProbeError) {
             Stop-Credential "AGENTQ_ASKPASS cannot be launched: $($program): $askPassProbeError"

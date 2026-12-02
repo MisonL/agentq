@@ -1108,7 +1108,18 @@ HIT（`-ne` 不分大小写）；`{"probed_at":"<epoch>"}` 同样（`[int64]::Tr
 **修法**：Windows 侧照 `AGENTQ_SSH` 那条探针再做一份（真实启动、传一个无害 prompt 参数、三流重定向、
 关闭 stdin 管道、10 秒预算、超时即 Kill），失败则 `Stop-Credential` 退 2。**代价已评估并接受**：
 每次带 `AGENTQ_ASKPASS` 的调用多一次进程启动，无网络、无远端接触；与 `Resolve-SshPath` 的既有
-探测同形。修复后两向实测：不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh。（`AGENTQ_PASSWORD` /
+探测同形。
+
+**0.1.59 的第一版修法是错的，0.1.60 已纠正。** 它把**所有**文件都拿去启动，而
+`Process.Start` 走 CreateProcess——跑不了 `#!/bin/sh`。但真机上的 MSYS ssh（Git Bash 9.9p1，
+`CLAUDE.md` 有实测记录）**能**跑 shebang 脚本。于是探测把一份**能工作**的配置判成坏的：
+CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」（plain/space，都是 shebang 脚本）
+全部在凭据守卫处被拒、从未到达 ssh，job 变红。**误拒一个能用的配置，比它所预防的「到 ssh 才 255」更糟。**
+
+0.1.60 的规则：读文件头两个字节，是 `#!` 就不探测（放行——ssh 能不能跑它取决于 ssh 的实现，
+客户端无从判断）；不是 shebang 才真实启动。两向实测：shebang 且无执行位 → 放行；无 shebang 的
+纯文本 → 本地拒绝；可执行程序 → 放行。**剩下的分歧只有一格**：shebang 脚本但没有执行位——
+POSIX 拒、Windows 收，因为 Windows 根本没有「执行位」这个属性。这一格**判不了**，如实记为平台差异。（`AGENTQ_PASSWORD` /
 `AGENTQ_PASSWORD_PROMPT` 在 Windows 客户端上明确不支持并具名拒绝，那是有意的平台差异。）
 
 ### 2026-11-17 第二轮终审（7 个只读 agent + Orca Codex）——审的是 v0.1.31 本身

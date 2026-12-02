@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.60](https://github.com/MisonL/agentq/releases/tag/v0.1.60)**（2026-12-02）— 第一百一十五类：**0.1.59 的修复本身是错的**。它把每个 askpass 文件都拿去 `Process.Start` 启动，而 CreateProcess 跑不了 `#!/bin/sh`；真机上的 MSYS ssh 却能跑，于是**误拒了能工作的配置**——CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」全被拦在凭据守卫、从未到达 ssh。改为读头两字节、`#!` 开头豁免探测，只对非 shebang 文件真实启动。
 - **[v0.1.59](https://github.com/MisonL/agentq/releases/tag/v0.1.59)**（2026-12-02）— 第一百一十四类：`AGENTQ_ASKPASS` 不可启动时**两端给不同答案**。POSIX 有 `[ -x ]` 守卫本地退 2、不调 ssh；Windows 只检查「是常规非重解析文件」，于是放行把请求交给了 ssh。实测同一配置：POSIX 退 2 且 ssh 未被调用、Windows 退 2 但 **ssh 已被调用**（那个 2 来自空回复的 JSON 校验，凭据从未被校验）——**同码反行为**。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害参数、三流重定向、关闭 stdin、10 秒预算）。
 - **[v0.1.58](https://github.com/MisonL/agentq/releases/tag/v0.1.58)**（2026-11-30）— 第一百一十三类：`install-client.sh` 的一条注释**说反了行为**。它声称「显式空 `AGENTQ_CLIENT_BIN_DIR` 会被拒」，实测空值等于未设置、落到 `~/.local/bin`；真正被拒的只有 `--bin-dir ""`。注释已改正并写明这个区别为什么承重，`AGENTQ_CLIENT_BIN_DIR` 也补进了 usage 与 `clients.md`。
 - **[v0.1.57](https://github.com/MisonL/agentq/releases/tag/v0.1.57)**（2026-11-29）— 第一百一十二类：`--version` **实现了但哪都没写**。它在两份客户端里都有、被设计成可脚本解析（代码注释原话），`--help`、`SKILL.md`、README 却全都提不到；`smoke/05` 验了输出格式、`smoke/12` 验了双端逐字一致，**只缺文档**。已补进两侧 usage 与 `SKILL.md` 的命令面。
@@ -87,6 +88,12 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-02  **0.1.60 —— 纠正 0.1.59 的 askpass 探测**。0.1.59 对所有 askpass 文件都做 `Process.Start` 启动探测，但 CreateProcess 跑不了 `#!/bin/sh`，而真机上的 MSYS ssh（Git Bash 9.9p1，`CLAUDE.md` 有实测）能跑 shebang 脚本——于是探测**误拒了可工作的配置**。证据是 CI 的 windows job：`smoke/12` 的「格式良好 askpass」（plain/space 两条，都是 shebang 脚本）全部在凭据守卫被拒、从未到达 ssh，job 变红。**误拒一个能用的配置，比它要预防的「到 ssh 才退 255」更糟。** 0.1.60 读文件头两字节，`#!` 开头即豁免探测（放行），只对非 shebang 文件真实启动。剩余分歧仅「shebang 脚本但没有执行位」——Windows 没有执行位属性，判不了，如实记为平台差异。
+  |  shebang 且无 +x → 放行；无 shebang 的纯文本 → 本地拒绝；可执行程序 → 放行；`smoke/12` cases=229 通过
+
+2026-12-02  **`smoke/35` 补 HOME/config 隔离**：做差分时发现手工测量没隔离 `HOME`，客户端读到了开发者本机的 `~/.config/agentq/config`——`AGENTQ_HOST` 纯空白按文档算「未设置」会回落到**那个人自己配的主机**，于是比较的不是代码行为而是机器状态。现将 `HOME`/`USERPROFILE` 指向空临时目录并 `-u` 掉 config/凭据/缓存变量；用带敌意的环境（`AGENTQ_CONFIG` 指向真主机 + `AGENTQ_HOST=' '`）验证仍 `cases=109`。加隔离时我自己把注释插进了行延续反斜杠与 `env` 之间，标记变量从未导出、导致 **30 个假红**，已修。
+  |  `smoke/35` → `cases=109 twins=agree pwsh=probed mutation-proof=tail-leading-zero`；`smoke/01` passed；`smoke/31` index=60 tags=60
 
 2026-12-02  **0.1.59 —— `AGENTQ_ASKPASS` 不可启动时两端不一致**（`docs/PLAN.md` 记为「未修、也未实测」的那条）。POSIX 用 `[ -x ]` 本地拒绝、不调 ssh；Windows 只验「是常规非重解析文件」，于是**放行**发出请求。实测用 0644 的 askpass 配记录调用的 ssh 桩：POSIX 退 2 + ssh 未调用；Windows 退 2 但 **ssh 已调用**（那个 2 是空回复的 JSON 校验失败，不是凭据校验）——**同码反行为**，违反 `CLAUDE.md` 的硬约束。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害 prompt 参数、三流重定向、关闭 stdin 管道、10 秒预算、超时 Kill），失败 `Stop-Credential` 退 2。**代价已评估**：带 ASKPASS 的调用多一次进程启动，无网络、无远端接触。
   |  不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh；**红证**：删掉探测后 `smoke/12` 的 `askpass-not-launchable` 报 `windows-exit=255 windows-message windows-contacted-ssh`；`smoke/01` passed、`smoke/12` cases=229 passed

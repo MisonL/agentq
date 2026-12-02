@@ -1372,8 +1372,16 @@ checked)
     # so the credential was never checked at all).  `no` for the ssh column is
     # what makes this case able to fail: without the launch probe Windows
     # reaches the stub and the row reports windows-contacted-ssh.
+    # NO shebang on purpose.  A `#!` script is EXEMPT from the Windows launch
+    # probe (CreateProcess cannot run it, but the real MSYS ssh can -- measured
+    # on the CI windows job in 0.1.59, where probing them refused working
+    # configurations).  So a shebang fixture would exercise the exemption, not
+    # the refusal, and the row would report windows-contacted-ssh for a correct
+    # client.  A plain text file is the shape neither client can run: POSIX
+    # answers with `[ -x ]`, Windows with the launch probe -- and this row fails
+    # if either side forwards it.
     twin_noexec_askpass="$work/twin-noexec-askpass"
-    printf '#!/bin/sh\necho pw\n' >"$twin_noexec_askpass"
+    printf 'not a program\n' >"$twin_noexec_askpass"
     chmod 644 "$twin_noexec_askpass"
     twin_strblank_case askpass-not-launchable AGENTQ_ASKPASS "$twin_noexec_askpass" 2 2 \
         'AGENTQ_ASKPASS' no -

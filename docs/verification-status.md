@@ -268,6 +268,24 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-02 `smoke/35` 补上 HOME/config 隔离——顺带抓到我自己写的行延续 bug
+
+手工做差分时发现自己的测量方法有缺陷：**没有隔离 `HOME`**，客户端于是读到了开发者本机的
+`~/.config/agentq/config`。实测形态：`AGENTQ_HOST=' '` 纯空白按文档算「未设置」，于是回落到
+**那个人自己配置里的主机**——比较的就不再是代码行为，而是机器状态。当次因为 `AGENTQ_SSH`
+指向桩才没有真的外连，但这个形态本身是隐患。
+
+`smoke/35` 已补：`HOME`/`USERPROFILE` 都指向空的临时目录，并 `-u` 掉 `AGENTQ_CONFIG`、
+`AGENTQ_ASKPASS`、`AGENTQ_PASSWORD`、`AGENTQ_PASSWORD_PROMPT`、`AGENTQ_PLATFORM_CACHE_DIR`。
+**验证方式是带敌意的环境**：`AGENTQ_CONFIG=<指向某个真主机的配置> AGENTQ_HOST=' ' ./smoke/35-…`
+仍然 `cases=109 twins=agree`，说明隔离真的生效（若没生效，那一格会落到配置里的主机）。
+
+**加隔离时我自己引入了第二个缺陷**：注释被插在
+`AGENTQ_SMOKE_SSH_CALLED="$posix_marker" \` 这一行的**行延续反斜杠与 `env` 之间**，于是命令行
+在那里就结束了，标记变量被赋给一个空命令、**从未导出**。结果 POSIX 侧一律读成「没调 ssh」，
+`109` 个用例里 **30 个假红**。修法是把注释移到该赋值**之前**并写明原因。教训与 `smoke/30`
+那次同源：**改 shell 的续行结构时，注释也是语法**。
+
 ### 2026-12-02 `AGENTQ_ASKPASS` 不可启动时两端不一致（0.1.59 已修）
 
 `CLAUDE.md` 的硬约束是「两份客户端对同一输入必须给同一答案」。`docs/PLAN.md` 记过一条**从未实测**的疑似违反：`AGENTQ_ASKPASS` 指向无法启动的文件时，POSIX 本地拒绝、Windows 放行。
@@ -282,6 +300,8 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 **两端退出码碰巧都是 2，但一个是本地拒绝、一个是已经发出了请求。** 这正是「同码反行为」，和 `smoke/35` 用第二判据抓的那类完全同形。
 
 **修法**：Windows 侧加真实启动探测（`AGENTQ_SSH` 探针的同形：无害参数、三流重定向、关闭 stdin、10 秒预算、超时 Kill），失败 `Stop-Credential` 退 2。修复后不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh。
+
+**0.1.59 的第一版修法是错的（0.1.60 纠正）**：它把每个文件都拿去 `Process.Start` 启动，而 CreateProcess 跑不了 `#!/bin/sh`。真机上的 MSYS ssh 却**能**跑（`CLAUDE.md` 记有实测），于是它误拒了能工作的配置——CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」都被拦在凭据守卫、从未到达 ssh。0.1.60 改为**读头两字节，`#!` 开头就豁免探测**，只对非 shebang 文件做真实启动；剩下的分歧仅限「shebang 脚本但没有执行位」，那是 Windows 没有执行位属性导致的、判不了的一格，如实记为平台差异。
 
 **红证**（`smoke/12` 新增 `askpass-not-launchable` 行，用既有的差分机制同时断言两端退出码、消息 token、以及「是否到达 ssh」）。把探测删掉、退回 0.1.58 行为后该行报：
 

@@ -54,6 +54,10 @@ if [ "$pwsh_probe_status" -ne 0 ]; then
     exit 1
 fi
 
+# An isolated HOME, so neither client can see the operator's real config.
+iso_home="$work/iso-home"
+mkdir -p "$iso_home"
+
 # A stub that succeeds without producing protocol JSON, and RECORDS that it
 # ran.  The record is the second, stronger comparator below -- see run_case.
 stub_dir="$work/stub"
@@ -94,11 +98,30 @@ run_case() {
     local posix_marker="$work/called-posix" ps_marker="$work/called-ps"
     local posix_status=0 ps_status=0
     rm -f "$posix_marker" "$ps_marker"
+    # HOME and USERPROFILE both point at an empty directory, and the config
+    # variables are unset, so neither client can read the OPERATOR's real
+    # ~/.config/agentq/config.  Without this the table is not a property of the
+    # code: measured 2026-12-02 while building a hand differential, a blank
+    # AGENTQ_HOST silently fell back to the host named in the developer's own
+    # config, so the clients dialled a real machine and the "same answer"
+    # comparison was reading environment state instead of behaviour.
+    #
+    # The comment sits ABOVE the marker assignment on purpose: putting it
+    # between that line's trailing backslash and `env` terminates the command,
+    # so the marker variable is assigned to nothing and never exported -- which
+    # reported POSIX as "never reached ssh" on 30 of 109 cases (measured the
+    # first time this isolation was added).
     AGENTQ_SMOKE_SSH_CALLED="$posix_marker" \
-    env "${envs[@]}" AGENTQ_SSH="$stub_dir/ssh" AGENTQ_HOST=smoke-host \
+    env -u AGENTQ_CONFIG -u AGENTQ_ASKPASS -u AGENTQ_PASSWORD \
+        -u AGENTQ_PASSWORD_PROMPT -u AGENTQ_PLATFORM_CACHE_DIR \
+        HOME="$iso_home" USERPROFILE="$iso_home" \
+        "${envs[@]}" AGENTQ_SSH="$stub_dir/ssh" AGENTQ_HOST=smoke-host \
         AGENTQ_REMOTE_PLATFORM=unix "$posix_client" "$@" >/dev/null 2>&1 || posix_status=$?
     AGENTQ_SMOKE_SSH_CALLED="$ps_marker" \
-    env "${envs[@]}" AGENTQ_SSH="$ps_stub_arg" AGENTQ_HOST=smoke-host \
+    env -u AGENTQ_CONFIG -u AGENTQ_ASKPASS -u AGENTQ_PASSWORD \
+        -u AGENTQ_PASSWORD_PROMPT -u AGENTQ_PLATFORM_CACHE_DIR \
+        HOME="$iso_home" USERPROFILE="$iso_home" \
+        "${envs[@]}" AGENTQ_SSH="$ps_stub_arg" AGENTQ_HOST=smoke-host \
         AGENTQ_REMOTE_PLATFORM=unix "$pwsh_binary" -NoProfile -NonInteractive -File "$ps_client" "$@" \
         >/dev/null 2>&1 || ps_status=$?
 
