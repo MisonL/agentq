@@ -182,7 +182,17 @@ cases=$((cases + 1))
 fresh="$work/fresh-dest"
 mkdir -p "$fresh"
 : >"$fresh/my-notes.txt"
-node "$copier" --dest "$fresh" >/dev/null 2>&1 || true
+# The exit status is asserted, not swallowed.  `|| true` here meant a copier
+# that copied and then failed -- or crashed after the two side effects this
+# case looks at -- still passed, because only effects were checked (noted by a
+# static audit 2026-12-03).
+install_rc=0
+node "$copier" --dest "$fresh" >/dev/null 2>&1 || install_rc=$?
+cases=$((cases + 1))
+if [ "$install_rc" -ne 0 ]; then
+    note "installing into a NEW directory with an unrelated file exited $install_rc, expected 0"
+    failures=$((failures + 1))
+fi
 if [ ! -e "$fresh/my-notes.txt" ]; then
     note "an install into a NEW directory deleted a file that was not part of the package"
     failures=$((failures + 1))
@@ -191,6 +201,49 @@ if [ ! -f "$fresh/SKILL.md" ]; then
     note "the safety gate stopped the COPY as well as the prune"
     failures=$((failures + 1))
 fi
+
+# --- 3d. a symbolic link in the destination is refused, never written through --
+# `copyFileSync` opens the destination with O_TRUNC, which follows a symlink, so
+# a planted `SKILL.md -> <victim>` would have overwritten the VICTIM with the
+# package bytes (measured 2026-12-03; the copy succeeded and said nothing).  The
+# victim is checked by content, because "the copy failed" is not the property
+# that matters here.
+cases=$((cases + 1))
+link_dest="$work/link-dest"
+mkdir -p "$link_dest"
+cp -R "$root/skill/." "$link_dest/"
+# The victim's content must DIFFER from the package's SKILL.md, otherwise a
+# write-through is invisible: shasum would match before and after (caught while
+# red-proving this very case -- the first version copied SKILL.md itself).
+printf 'this file must not be overwritten by the copier\n' >"$work/link-victim.txt"
+rm -f "$link_dest/SKILL.md"
+ln -s "$work/link-victim.txt" "$link_dest/SKILL.md"
+victim_before=$(shasum <"$work/link-victim.txt")
+link_rc=0
+node "$copier" --dest "$link_dest" >"$work/link.out" 2>"$work/link.err" || link_rc=$?
+if [ "$link_rc" -ne 2 ]; then
+    note "a symbolic link in the destination was not refused (exit $link_rc, expected 2)"
+    failures=$((failures + 1))
+fi
+if [ "$(shasum <"$work/link-victim.txt")" != "$victim_before" ]; then
+    note "the copy wrote THROUGH a destination symlink and modified the link target"
+    failures=$((failures + 1))
+fi
+grep -qF 'refusing to write through a symbolic link' "$work/link.err" || {
+    note "the refusal did not name the reason"
+    failures=$((failures + 1))
+}
+cases=$((cases + 1))
+check_rc=0
+node "$copier" --dest "$link_dest" --check >"$work/linkcheck.out" 2>"$work/linkcheck.err" || check_rc=$?
+if [ "$check_rc" -ne 1 ]; then
+    note "--check did not report a destination symlink as drift (exit $check_rc, expected 1)"
+    failures=$((failures + 1))
+fi
+grep -qF 'symbolic link, not a regular file' "$work/linkcheck.err" || {
+    note "--check reported drift without naming the symbolic link"
+    failures=$((failures + 1))
+}
 
 # --- 4. each drift shape is NAMED, not merely counted ---------------------
 expect_drift() { # $1=label $2=expected substring $3=setup command

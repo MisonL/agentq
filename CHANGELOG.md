@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.63](https://github.com/MisonL/agentq/releases/tag/v0.1.63)**（2026-12-03）— **修 0.1.61 引入的回归**：`mark_request_removed` 的恢复分支里 `exit $?` 写成了独立语句，导致该分支无条件以 **0 + 空 stdout** 退出；同时 `removing` 记录的绑定不可信不再折成 `2`，背景收敛改为跳过。
 - **[v0.1.62](https://github.com/MisonL/agentq/releases/tag/v0.1.62)**（2026-12-02）— 发布卫生：`v0.1.61` 的 tag 指向的提交漏了版本索引行，其 release 校验因此失败；不重写已推送的 tag，改为以 0.1.62 重新过门。（代码与 0.1.61 相同。）
 - **[v0.1.61](https://github.com/MisonL/agentq/releases/tag/v0.1.61)**（2026-12-02）— **破坏性变更**：`lookup`/`remove` 在「记录的实例绑定与当前可见任务不一致」时由 `2/protocol_error` 改为 `6/unavailable`，与 `wait`/`logs`/`status --task` 统一；`doctor` 新增 `records=`/`tombstones=`。
 - **[v0.1.60](https://github.com/MisonL/agentq/releases/tag/v0.1.60)**（2026-12-02）— 第一百一十五类：**0.1.59 的修复本身是错的**。它把每个 askpass 文件都拿去 `Process.Start` 启动，而 CreateProcess 跑不了 `#!/bin/sh`；真机上的 MSYS ssh 却能跑，于是**误拒了能工作的配置**——CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」全被拦在凭据守卫、从未到达 ssh。改为读头两字节、`#!` 开头豁免探测，只对非 shebang 文件真实启动。
@@ -90,6 +91,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-03  **0.1.63 —— 修 0.1.61 引入的静默成功回归**。`mark_request_removed` 的恢复分支（另一个读进程已把记录收敛成 `removed`）里，我把 `fail` 拆成了「响应 + `exit $?`」，而 `exit $?` 是**独立语句**、无条件执行：该分支于是以 **0 + 空 stdout** 退出，调用方看到 JSON 校验失败，而 `remove --label` 会把它记成失败项。已改成 `if` 块。同时 `removing` 记录的「绑定不可信」不再折成 `2`：背景收敛（从 `ensure_daemon` 进入，会影响**每条**命令）改为**跳过**该记录，让真正被问到的命令自己作答——`lookup` 给 `4/removing`、`remove` 与 `status --task` 给 `6/unavailable`。
+  |  `smoke/26` 新增 W6c/W6d（旧服务端：lookup 2≠4、status 2≠6、remove 2≠6、W6d 退 0 空体），新版 cases=162 全过
 
 2026-12-02  **0.1.62 —— 修正发布门禁**。`v0.1.61` 的 tag 指向的提交里，CHANGELOG 的版本索引行没有真正写进去（插入脚本只断言了锚点唯一、没断言插入结果存在，于是打印成功而内容缺失），发布校验报 `tag v0.1.61 has no version-index line`。按「不重写已推送引用」的规则不移动该 tag，改为切 0.1.62 重新过门；代码与 0.1.61 相同。
   |  ./run-tests.sh → 35 ran，唯一红是 `31`（tag 尚未创建，预期）；打 tag 后 `31` 报 index=63 tags=63 转绿

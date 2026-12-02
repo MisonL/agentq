@@ -815,9 +815,9 @@ HIT（`-ne` 不分大小写）；`{"probed_at":"<epoch>"}` 同样（`[int64]::Tr
 `smoke/10`的 D2/规则 B 已知窗口；`smoke/11`的零断言形态；`smoke/02`站点扫描的覆盖
 边界；`smoke/16` R4 的路径字面豁免；部分跨文档计数；安全 agent 的 P3-1/P3-3/P3-4
 （只读协议即可构造的低价值信息面，未改动）；pwsh7.0–7.4 无 `-DateKind`；生产环境
-仍未验证；**`lookup`/`remove` 对「记录绑定不上这个任务实例」答 `2/protocol_error`，
-而 `wait`/`logs`/`status --task` 对同一状态答 `6/unavailable`**——同一状态两个码，
-改成 `6` 属契约变更，见 `docs/performance.md` 2026-11-27 第 ③ 条；**request record
+仍未验证；**`lookup`/`remove` 对「记录绑定不上这个任务实例」曾答 `2/protocol_error`，
+而 `wait`/`logs`/`status --task` 对同一状态答 `6/unavailable`**——同一状态两个码。
+**已在 0.1.61 统一为 `6/unavailable`**（破坏性变更，见 `docs/performance.md` 2026-11-27 第 ③ 条与下文）；`removing` 记录的同类情形在 0.1.63 收尾（背景收敛改为跳过，`lookup` 答 `4/removing`、`remove` 与 `status --task` 答 `6`）；**request record
 无保留期**，增长是「条数无界 × 每条命令扫 3–4 遍」双重（同文档第 ② 条）；安装器把
 8 类临时名留给 EXIT trap 而不纳进崩溃守卫（`skill/references/install.md:23` 明说
 那类文件可直接删，属记录而非缺陷）；**`dup_guards` 只看「相邻两行是同一次守卫调用」**，

@@ -203,6 +203,20 @@ function main(argv) {
     for (const file of files) {
       const target = destinationPath(destination, file);
       let same = false;
+      // `sha256` follows the link, so a symlink pointing at a file with the
+      // right content used to read as "matches".  It is not the package's
+      // file, and a copy would (before the guard below) write THROUGH it.
+      let link = false;
+      try {
+        link = fs.lstatSync(target).isSymbolicLink();
+      } catch (error) {
+        link = false;
+      }
+      if (link) {
+        drifted += 1;
+        process.stderr.write(PROGRAM + ': symbolic link, not a regular file: ' + target + '\n');
+        continue;
+      }
       try {
         same = sha256(path.join(packageRoot, file)) === sha256(target);
       } catch (error) {
@@ -281,6 +295,22 @@ function main(argv) {
   for (const file of files) {
     const target = destinationPath(destination, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
+    // `copyFileSync` opens the destination with O_TRUNC, which FOLLOWS a
+    // symbolic link: a `SKILL.md -> ~/.ssh/authorized_keys` planted in the
+    // destination would be overwritten with the package's bytes instead of
+    // being replaced, and nothing in the output said so (measured 2026-12-03).
+    // The destination belongs to the user, so refuse rather than unlink: a
+    // symlink there is either deliberate or an attack, and neither is this
+    // command's to destroy.
+    let existing = null;
+    try {
+      existing = fs.lstatSync(target);
+    } catch (error) {
+      if (error.code !== 'ENOENT') fail('cannot inspect ' + target + ': ' + error.message);
+    }
+    if (existing && existing.isSymbolicLink()) {
+      fail('refusing to write through a symbolic link: ' + target);
+    }
     // `fs.copyFileSync` copies bytes only -- no newline or encoding conversion
     // happens here, which is what keeps the two canonical server copies
     // byte-identical after a copy.

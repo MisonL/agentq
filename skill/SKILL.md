@@ -1,7 +1,7 @@
 ---
 name: agentq
 description: 将任意授权命令提交到已配置的远程主机并持久化跟踪进度、日志、结果、失败或取消。用户要求远程执行、后台执行、SSH 断线后继续、获取目标机任务进度或结果时使用；用户需要人类交互 SSH 会话保活和重连时使用随 Skill 提供的 sshp。本地调用端覆盖 Windows CMD、PowerShell、Git Bash 与 POSIX sh、bash、zsh；目标机支持 Windows、WSL、Linux、macOS；不在目标机运行 Codex。
-version: 0.1.62
+version: 0.1.63
 ---
 
 # AgentQ Remote Queue
@@ -45,7 +45,7 @@ agentq [--host <ssh-host>] doctor [--full]
 agentq --version
 ```
 
-`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.62`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
+`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.63`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
 
 ## 退出码
 
@@ -60,7 +60,7 @@ agentq --version
 | `6` | 无法给出可信答案：`unavailable`（`wait` 的终态不可确认、**预算耗尽**；`logs` 的身份歧义或日志不可用；`status --task` 的身份歧义；**`lookup`/`remove` 遇到「记录绑定不上当前可见任务」——0.1.61 起统一为 6，此前误报 `2`**） | 否 |
 | `42-45` / `124` | Windows launcher / 平台探测超时 | 否 |
 | `255` | **ssh 传输故障**（连不上、认证失败、被 ssh 自己拒绝）。这是**唯一可重试**的一类：用**同一 request ID** `lookup` 对账，绝不换新 ID 重提同一命令 | 否 |
-| `127` | 客户端本机缺少它要用的辅助命令（仅在 Windows 编码路径上出现：`iconv` / `base64`）；**不是**目标的错，也不是参数错 | 否，装齐辅助命令后重跑 |
+| `127` | 两种来源：客户端本机缺少它要用的辅助命令（Windows 编码路径上的 `iconv` / `base64`），或 `sshp` 在**目标机**上缺一个多路复用器（`tmux` / `screen` / `zellij`，三者有其一即可；实测该分支退 127）——消息会点名是哪一侧；**不是**参数错 | 否，按消息装齐对应一侧的命令后重跑 |
 | `130` | 被信号终止（`HUP`/`INT`/`TERM`），客户端已清理自己的临时文件。任务**可能仍在跑** | 否，用 `status`/`wait` 重新确认 |
 
 **`5` 和 `6` 都不是任务完成。** 退出码 `2` 的四类 `reason`（`protocol_error`、`lock_contention`、
@@ -96,7 +96,7 @@ agentq --version
 - AgentQ 防护的是调用端 SSH/终端中断，不承诺目标主机或队列服务发生生命周期变化时任务继续执行。Windows 服务由当前用户的交互式计划任务启动；Linux 使用 systemd 用户服务并启用 linger；macOS 使用由 root 注册、由目标用户运行的系统 LaunchDaemon。不要将调用端重连能力等同于目标任务在服务生命周期变化后的继续执行。
 - Windows 服务资产位于受保护的 `C:\ProgramData\AgentQ`，不应从共享用户目录调用或修改。Linux/macOS 服务资产位于 `~/.agentq`，通过权限为 `0700` 的 Unix socket 通信；不需要也不应暴露队列网络端口。**该「0700 socket」的说法只对 Unix 成立**：Windows 上 Pueue 回落 TCP + TLS（`use_unix_socket` 是 Unix-only 字段），监听回环，其保护来自 `Set-PrivateTreeAcl` 给 `C:\ProgramData\AgentQ` 施加的私有 ACL（只有该用户、SYSTEM、Administrators），而不是文件模式——Pueue 在非 Unix 分支不设置 `shared_secret`/`certs/` 的文件模式（新建文件默认 0644），这是已记录的边界：这些凭据文件的纵深防御依赖父目录 ACL，不依赖 0600 模式（`docs/PLAN.md` A28）。
 - 安装或升级只在目标队列没有活动或非终态任务时执行，历史 `Done` 记录可以保留。安装器会先暂存并校验 Pueue 二进制、验证依赖与服务端语法，再切换服务；Windows 首次启动后还会验证 Pueue 的 TLS 证书、私钥和共享密钥，并重新施加私有 ACL。健康检查失败会恢复上一份部署。**两个安装器在启动时都会拒绝「上一次运行在换根中途崩溃」的现场**：若根目录缺失或旁边残留事务目录（Windows 为 `.AgentQ.backup.*`/`.stage.*`/`.failed.*`，Unix 为 `..agentq.backup.*`/`.stage.*`/`.failed.*`——双点），它会停止并报出这些路径（旧队列与凭据就在 backup 里），等你把 backup 移回根目录恢复、或确认放弃后手动清掉再重跑——它不会自动删除、合并或恢复任何东西。Windows 上两个安装器都会在任何写入之前拒绝这种现场；Windows上 Git Bash解析与 stage资产检查在它之前（失败时先报那些错误，同样无写入）（旧的「wrapper 已存在」提示只在无残留时出现，且不描述这一情形）。运行中的守护进程状态异常时，服务端拒绝擅自干预队列，避免中断未知任务。
-- 已移除任务的请求 tombstone 默认保留 30 天，并由后续 AgentQ 操作按日清理。保留期内同一请求 ID 不能复用；过期并清理后它会变为 `not_found`，因此新任务仍应生成新的请求 ID，避免混淆历史结果。**数据留存需知**：每个 request record 以明文 JSON 保存**完整的命令文本**（`payload.argv`）与工作目录，tombstone **不含**命令文本（只有版本、请求 ID、任务 ID、时间戳与状态）——但记录本身在任务被移除后要等到归档才删除，所以队列里跑过的每条命令在 30 天内仍可能从数据目录读回。提交含敏感内容的命令前先想到这一点；删除痕迹需要连 tombstone 一起处理（手工清理数据目录前先确认没有活动任务，且不要绕过安装器的锁语义）。**从未 `remove` 的任务，其 request record 不会过期。** 这不是漏掉的清理：record 是 `submit` 对同一 request ID 幂等的依据，删掉它会让一次重试**再入队一份**用户命令（重复执行远比磁盘增长严重）。要看数据目录的当前规模用 `doctor` 的 `records=` 与 `tombstones=` 两行；要真正回收空间，就按流程 `remove` 掉不再需要的任务——那些记录会归档成 tombstone 并按 30 天保留期清理。
+- 已移除任务的请求 tombstone 默认保留 30 天，并由后续 AgentQ 操作按日清理。保留期内同一请求 ID 不能复用；过期并清理后它会变为 `not_found`，因此新任务仍应生成新的请求 ID，避免混淆历史结果。**数据留存需知**：每个 request record 以明文 JSON 保存**完整的命令文本**（`payload.argv`）与工作目录，tombstone **不含**命令文本（只有版本、请求 ID、任务 ID、时间戳与状态）——**记录在 `remove` 时就被归档并删除**（`archive_removed_request` 写 tombstone 后移除 record 文件），所以被移除任务的命令文本**不会**随 30 天保留期留在盘上；30 天的是不含命令文本的 tombstone。真正长期留着命令文本的是**从未 `remove`** 的任务（见上一段）。提交含敏感内容的命令前先想到这一点；删除痕迹需要连 tombstone 一起处理（手工清理数据目录前先确认没有活动任务，且不要绕过安装器的锁语义）。**从未 `remove` 的任务，其 request record 不会过期。** 这不是漏掉的清理：record 是 `submit` 对同一 request ID 幂等的依据，删掉它会让一次重试**再入队一份**用户命令（重复执行远比磁盘增长严重）。要看数据目录的当前规模用 `doctor` 的 `records=` 与 `tombstones=` 两行；要真正回收空间，就按流程 `remove` 掉不再需要的任务——那些记录会归档成 tombstone 并按 30 天保留期清理。
 
 **不要清理 `.legacy-orphans/` 目录**：安装/升级**之后第一条走协议写操作的命令**（`acquire_operation_lock` → `ensure_request_record_layout`）会把这些违反当前 request-id 规则的旧 record/tombstone **移入**数据目录下的 `.legacy-orphans/` 存档（安装器本身不碰它们）（改名而不是删除，且不会被保留期清理扫描到），那里是历史记录的唯一副本；确认不再需要时再人工删除。
 - 不要用它绕过用户确认、安全策略、权限边界或长任务的资源限制。

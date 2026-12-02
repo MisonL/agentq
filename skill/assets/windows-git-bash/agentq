@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.62'
+agentq_version='0.1.63'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -5209,6 +5209,18 @@ recover_removing_requests() {
         else
             reconcile_status=$?
         fi
+        # rc 6 = the record's task binding cannot be verified.  Recovery is
+        # OPPORTUNISTIC: it must neither converge on a guess nor take the whole
+        # command down.  Until 2026-12-03 every rc but 1 fell into `fail` (exit
+        # 2), and because this runs from ensure_daemon that 2 replaced the real
+        # answer for EVERY command -- `lookup` reported protocol_error instead
+        # of the 4/removing that its own branch gives, and unrelated commands
+        # died on somebody else's record.  Skipping leaves the record untouched
+        # so whichever command is actually asked about it answers from its own
+        # contract: lookup -> 4/removing, remove -> 6/unavailable.
+        if [ "$reconcile_status" -eq 6 ]; then
+            continue
+        fi
         [ "$reconcile_status" -eq 1 ] ||
             fail "cannot recover removing AgentQ request: $request_id"
     done < <(jq -r '.[] | select(.state == "removing") | .request_id, tojson' <<<"$records")
@@ -5449,12 +5461,21 @@ mark_request_removed() {
             fail "cannot read the AgentQ request task id: $request_id"
         removal_read_task_created_at=$(jq -r '.task_created_at' <<<"$record") ||
             fail "cannot read the AgentQ request task creation time: $request_id"
-        [ "$removal_read_task_id" = "$task_id" ] ||
+        # `if`, not `[ … ] || cmd` followed by `exit $?`: the bare exit was a
+        # SEPARATE statement, so it ran unconditionally and turned this branch
+        # -- the lock-free reader converged the record to `removed` -- into
+        # `exit 0` with EMPTY stdout (measured 2026-12-03 with a four-line
+        # replica).  0.1.61 introduced it when the `fail` here was split into a
+        # response plus an exit; validate_task_removal got braces and these two
+        # did not.
+        if [ "$removal_read_task_id" != "$task_id" ]; then
             unavailable_task_response "$task_id" "AgentQ request record does not match the task being removed: $request_id"
             exit $?
-        [ "$removal_read_task_created_at" = "$task_created_at" ] ||
+        fi
+        if [ "$removal_read_task_created_at" != "$task_created_at" ]; then
             unavailable_task_response "$task_id" "AgentQ request record does not match the task creation time being removed: $request_id"
             exit $?
+        fi
         if ! archive_removed_request "$request_id" "$record" >/dev/null; then
             fail "cannot archive removed AgentQ request while removing task: $request_id"
         fi
@@ -8174,9 +8195,17 @@ remove_task() {
         # removing.  A read failure is not "not removing": say so.
         remove_recovery_state=$(jq -r '.state' <<<"$record") ||
             fail "cannot read the AgentQ request record state: ${task_id-}"
-        if [ "$remove_recovery_state" = removing ] && reconcile_removing_request "$request_id" "$record" >/dev/null; then
-            jq -cn --argjson task_id "$task_id" '{task_id: $task_id, removed: true, recovered: true}'
-            return 0
+        if [ "$remove_recovery_state" = removing ]; then
+            remove_recovery_rc=0
+            reconcile_removing_request "$request_id" "$record" >/dev/null || remove_recovery_rc=$?
+            if [ "$remove_recovery_rc" -eq 6 ]; then
+                unavailable_task_response "$task_id" 'the stored AgentQ record does not match the visible task'
+                return 6
+            fi
+            if [ "$remove_recovery_rc" -eq 0 ]; then
+                jq -cn --argjson task_id "$task_id" '{task_id: $task_id, removed: true, recovered: true}'
+                return 0
+            fi
         fi
     fi
 

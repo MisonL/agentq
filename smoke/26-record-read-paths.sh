@@ -90,6 +90,18 @@ case "$*" in
   *"group --json"*)
     printf '%s\n' '{"agentq":{"status":"Running","parallel_tasks":1},"default":{"status":"Running","parallel_tasks":1}}'
     ;;
+  *"remove"*)
+    # Race fixture: a lock-free reader converges the record to `removed` while
+    # this `remove` sits between its two bookkeeping steps.  The file names the
+    # record to converge; absent, this branch does nothing.
+    if [ -f "$self_dir/converge-record" ]; then
+      converge=$(cat "$self_dir/converge-record")
+      if [ -f "$converge" ]; then
+        jq -c '.state = "removed"' "$converge" > "$converge.tmp" && mv "$converge.tmp" "$converge"
+      fi
+    fi
+    printf '%s 4.0.4\n' pueue
+    ;;
   *) printf '%s 4.0.4\n' pueue ;;
 esac
 SH
@@ -416,6 +428,58 @@ assert_json w6b-wait '.state == "unavailable"'
 run_case w6b-remove remove 1002
 assert_rc w6b-remove 6
 assert_json w6b-remove '.state == "unavailable"'
+rm -f "$work/tasks.json"
+
+# W6c. The `removing` twin of W6b.  0.1.61 unified `lookup`/`remove` with the
+#     read commands for `accepted` records but left the `removing` path folding
+#     rc 6 into `fail` (exit 2) -- so the SAME untrustworthy binding answered 6
+#     or 2 depending on which state the record happened to be in, and because
+#     that path runs from ensure_daemon the wrong answer reached every command.
+#     Measured 2026-12-03 with a `removing` record whose task_label matches the
+#     visible task but whose task_created_at does not.
+clear_runtime
+cat > "$work/tasks.json" <<'TASKS'
+{"tasks":{"1003":{"id":1003,"created_at":"2026-10-01T00:00:00Z","command":"true","label":"agentq:AQREAD-MISR-0000001","status":{"Running":{}},"group":"agentq"}},"groups":{"agentq":{"status":"Running","parallel_tasks":1},"default":{"status":"Running","parallel_tasks":1}}}
+TASKS
+put_record AQREAD-MISR-0000001 removing 1003 '"2026-09-29T00:00:00Z"'
+# lookup is asked about a REQUEST and the record says "removal in progress":
+# that IS answerable, so it answers 4/removing -- not 6, and (the 2026-12-03
+# defect) not 2/protocol_error borrowed from the background recovery.  The
+# task-id commands are asked a question the stored metadata cannot settle, so
+# they answer 6/unavailable.  Both shapes assert the JSON body, because the
+# recovery defect also produced bare stderr with no body.
+run_case w6c-lookup lookup AQREAD-MISR-0000001
+assert_rc w6c-lookup 4
+assert_json w6c-lookup '.state == "removing"'
+run_case w6c-status-task status --task 1003
+assert_rc w6c-status-task 6
+assert_json w6c-status-task '.state == "unavailable"'
+run_case w6c-remove remove 1003
+assert_rc w6c-remove 6
+assert_json w6c-remove '.state == "unavailable"'
+rm -f "$work/tasks.json"
+
+# W6d. The record was already converged to `removed` by a lock-free reader while
+#     this `remove` was running -- the recovery branch mark_request_removed
+#     documents.  0.1.61/0.1.62 wrote that guard as `[ … ] || response` followed
+#     by a SEPARATE `exit $?`, so the exit ran unconditionally: `remove` left
+#     with status 0 and EMPTY stdout (measured 2026-12-03 with a four-line
+#     replica), and every caller saw a failed JSON validation instead of the
+#     answer.  A green suite missed it because nothing asserted that a
+#     successful remove carries a body -- so assert exactly that.
+clear_runtime
+cat > "$work/tasks.json" <<'TASKS'
+{"tasks":{"1004":{"id":1004,"created_at":"2026-10-01T00:00:00Z","command":"true","label":"agentq:AQREAD-CONV-0000001","status":{"Done":{"result":"Success","exit_code":0}},"group":"agentq"}},"groups":{"agentq":{"status":"Running","parallel_tasks":1},"default":{"status":"Running","parallel_tasks":1}}}
+TASKS
+put_record AQREAD-CONV-0000001 accepted 1004 '"2026-10-01T00:00:00Z"'
+# `accepted` on disk on purpose: a `removed` record is archived before any
+# command runs, so seeding that state never reaches the branch.  The stub
+# converges it DURING `pueue remove` -- exactly the window the code documents.
+printf '%s' "$work/data/agentq-requests/AQREAD-CONV-0000001.json" > "$work/converge-record"
+run_case w6d-remove remove 1004
+assert_rc w6d-remove 0
+assert_json w6d-remove '.removed == true'
+assert_json w6d-remove 'has("task_id")'
 rm -f "$work/tasks.json"
 
 # ------------------------------------------------- native-Windows jq (CRLF)
