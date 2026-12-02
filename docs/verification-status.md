@@ -268,6 +268,36 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-02 0.1.61 破坏性变更：`lookup`/`remove` 的实例绑定失败改答 `6`
+
+`docs/PLAN.md` 一直记着这一条却又写着「留给下一次有意的破坏性变更一起做，不夹带在优化里」。
+用户裁定「你来决定，全部优化好」之后，就把它作为**一次有意的变更**做掉了。
+
+**实测取证（沙箱，篡改 record 的 `task_created_at`）**：
+
+| 命令 | 0.1.60 | 0.1.61 |
+| --- | --- | --- |
+| `lookup <rid>` | `2`，**无 JSON 体** | `6`，`{"request_id":…,"task_id":null,"state":"unavailable"}` |
+| `remove <id>` | `2`，无体 | `6`，`{"task_id":…,"state":"unavailable"}` |
+| `wait`/`logs`/`status --task` | `6` | `6`（不变） |
+
+判据是：`2` 的语义是「改参数」，而这里的参数是对的，错的是**存储的元数据**，所以 `6`
+（无法给出可信答案）才是诚实的答案。改动点在 `reconcile_accepted_request`（两处不匹配，
+改为 `return 6` 并由 `submit`/`lookup` 两个调用点转成带体的 `6`）与 `validate_task_removal`/
+`mark_request_removed`（三处，直接 `exit 6`——这几个不是命令替换调用，`exit` 能到达客户端）。
+
+**红证**：`smoke/26` 新增 W6b，断言五条命令都答 `6` 且 `.state == "unavailable"`。
+用 `git show HEAD:` 取回 0.1.60 的服务端跑同一个新用例，报 **5 个失败**
+（`w6b-lookup`/`w6b-remove` 期望 6 得 2，另三条 JSON 断言同时失败）；换回新服务端即通过。
+正常路径也跑过（submit → lookup reused → wait Success → logs → remove → lookup removed →
+重投被拒），没有回归。
+
+**保留期：决定不做清理。** `remove` 会把 record 归档成 tombstone 并按 30 天清理，所以
+**只有「从未 remove」的任务其 record 会一直留着**。删掉它们看着像「优化」，实际会破坏
+`submit` 对 request ID 的幂等——重试会**再入队一份用户命令**。重复执行的代价远大于磁盘增长，
+所以这个方向被明确放弃，改为把规模**公开**：`doctor` 加 `records=`/`tombstones=` 两行
+（实测与磁盘计数一致：提交 2 条、移除 1 条 → `records=1 tombstones=1`）。
+
 ### 2026-12-02 补齐最后两条缺红证的检查：`02` 与 `16`
 
 此前统计里只剩这两条「有内部校准自检、但没有对被测对象做过变异」。两条都补了实测：

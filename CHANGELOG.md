@@ -89,6 +89,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-02  **0.1.61 —— 破坏性变更：`lookup`/`remove` 的实例绑定失败改答 `6`**。同一条件（记录里的 `task_created_at` 与当前可见任务不一致）此前给两个答案：`wait`/`logs`/`status --task` 答 `6/unavailable`，`lookup`/`remove` 答 `2/protocol_error`——而 `2` 在契约里意味着「改参数」，可这里参数是对的、错的是**存储的元数据**。现统一为 `6` 且带 `{"state":"unavailable"}` 体（此前 `2` 连 JSON 都没有）。调用方若把这两个命令的 `2` 当成「参数错」处理，需要改为按 `6` 处理。同时 `doctor` 新增 `records=`/`tombstones=`：未 `remove` 的任务记录**不设过期**（删它会破坏 `submit` 幂等，重试可能重复执行命令），所以把规模公开出来而不是悄悄回收。
+  |  `smoke/26` 新增 W6b（五条命令同一答案，旧服务端 5 个失败 / 新服务端通过）；`doctor` 计数与磁盘实测一致
+
 2026-12-02  **补齐 `smoke/02` 与 `smoke/16` 的红证**（此前只剩这两条只有内部校准自检）。`16` 用 RFC 5737 的 TEST-NET-3 保留地址（文档专用）植入一个未跟踪文件：报 `1 violation(s) across 153 file(s)`、退出码 1、地址脱敏；删除后 152 文件、退出码 0，顺带证明它扫的是工作树而非 git 索引。`02` 把服务端 `fail()` 的 `reason=` 输出改成空操作：报 38 个失败、退出码 1；还原后 0。`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（2683s）**
   |  `smoke/16` 违规 → exit 1 / 清理 → exit 0；`smoke/02` 变异 → 38 failure / 还原 → exit 0
 

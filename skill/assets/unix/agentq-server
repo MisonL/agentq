@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.60'
+agentq_version='0.1.61'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -5089,7 +5089,8 @@ reconcile_accepted_request() {
             fail "cannot read the AgentQ observed task creation time: ${task_id-}"
         validate_task_id_precision "$observed_task_id"
         if [ "$observed_task_id" != "$expected_task_id" ] || [ "$observed_task_created_at" != "$expected_task_created_at" ]; then
-            fail "AgentQ request record does not match the visible Pueue task: $request_id"
+            # The caller turns this into 6/unavailable.
+            return 6
         fi
         printf '%s\n' "$record"
         return 0
@@ -5163,7 +5164,8 @@ reconcile_removing_request() {
             fail "cannot read the AgentQ observed task creation time: ${task_id-}"
         validate_task_id_precision "$observed_task_id"
         if [ "$observed_task_id" != "$expected_task_id" ] || [ "$observed_task_created_at" != "$expected_task_created_at" ]; then
-            fail "AgentQ removing request does not match the visible Pueue task: $request_id"
+            # The caller turns this into 6/unavailable.
+            return 6
         fi
         printf '%s\n' "$record"
         return 1
@@ -5210,6 +5212,28 @@ recover_removing_requests() {
         [ "$reconcile_status" -eq 1 ] ||
             fail "cannot recover removing AgentQ request: $request_id"
     done < <(jq -r '.[] | select(.state == "removing") | .request_id, tojson' <<<"$records")
+}
+
+# One condition, one answer.  A request record whose TASK BINDING cannot be
+# trusted used to get 2/protocol_error from `lookup` and `remove`, while
+# `wait`/`logs`/`status --task` answered 6/unavailable for the same state.  Two
+# codes for one condition, and 2 is documented as "a protocol/parameter error --
+# change your arguments", which is wrong advice here: the arguments are fine,
+# the STORED METADATA is inconsistent.  Measured 2026-12-02 in the sandbox on a
+# record whose task_created_at was tampered with: `lookup` exited 2 with no JSON
+# body, `remove` exited 2, the other three exited 6 with {"state":"unavailable"}.
+unavailable_task_response() { # <task-id> <message>
+    jq -cn --argjson task_id "$1" '{task_id: $task_id, state: "unavailable"}' ||
+        fail 'cannot encode the unavailable AgentQ task state'
+    printf '%s: %s\n' "$program" "$2" >&2
+    return 6
+}
+
+unavailable_request_response() { # <request-id> <message>
+    jq -cn --arg request_id "$1" '{request_id: $request_id, task_id: null, state: "unavailable"}' ||
+        fail 'cannot encode the unavailable AgentQ request state'
+    printf '%s: %s\n' "$program" "$2" >&2
+    return 6
 }
 
 request_response() {
@@ -5309,8 +5333,14 @@ validate_task_removal() {
         fail "cannot read the AgentQ request task id: $request_id"
     record_task_created_at=$(jq -r '.task_created_at' <<<"$record") ||
         fail "cannot read the AgentQ request task creation time: $request_id"
-    [ "$record_task_id" = "$task_id" ] || fail "AgentQ request record does not match the task being removed: $request_id"
-    [ "$record_task_created_at" = "$task_created_at" ] || fail "AgentQ request record does not match the task creation time being removed: $request_id"
+    [ "$record_task_id" = "$task_id" ] ||
+        { unavailable_task_response "$task_id" "AgentQ request record does not match the task being removed: $request_id"; exit $?; }
+    # Same condition, same answer as wait/logs/status --task: 6/unavailable.
+    # This function is called directly (not in `$( )`), so exiting here reaches
+    # the client; `fail` would have exited 2 and told the caller to "change your
+    # arguments", which is wrong advice when the stored metadata is inconsistent.
+    [ "$record_task_created_at" = "$task_created_at" ] ||
+        { unavailable_task_response "$task_id" "AgentQ request record does not match the task creation time being removed: $request_id"; exit $?; }
 }
 
 mark_request_removing() {
@@ -5420,9 +5450,11 @@ mark_request_removed() {
         removal_read_task_created_at=$(jq -r '.task_created_at' <<<"$record") ||
             fail "cannot read the AgentQ request task creation time: $request_id"
         [ "$removal_read_task_id" = "$task_id" ] ||
-            fail "AgentQ request record does not match the task being removed: $request_id"
+            unavailable_task_response "$task_id" "AgentQ request record does not match the task being removed: $request_id"
+            exit $?
         [ "$removal_read_task_created_at" = "$task_created_at" ] ||
-            fail "AgentQ request record does not match the task creation time being removed: $request_id"
+            unavailable_task_response "$task_id" "AgentQ request record does not match the task creation time being removed: $request_id"
+            exit $?
         if ! archive_removed_request "$request_id" "$record" >/dev/null; then
             fail "cannot archive removed AgentQ request while removing task: $request_id"
         fi
@@ -7012,6 +7044,10 @@ submit() {
                 printf '%s: multiple Pueue tasks share the AgentQ label for this request; the server cannot choose safely: %s\n' "$program" "$request_id" >&2
                 return 4
             fi
+            if [ "$reconcile_accepted_rc" -eq 6 ]; then
+                unavailable_request_response "$request_id" 'the stored AgentQ record does not match the visible task'
+                return 6
+            fi
             if [ "$reconcile_accepted_rc" -ne 0 ] && [ "$reconcile_accepted_rc" -ne 1 ]; then
                 fail 'cannot inspect Pueue while reconciling an AgentQ request'
             fi
@@ -7298,6 +7334,10 @@ lookup() {
             printf '%s: multiple Pueue tasks share the AgentQ label for this request; the server cannot choose safely: %s\n' "$program" "$request_id" >&2
             return 4
         fi
+        if [ "$reconcile_accepted_rc" -eq 6 ]; then
+            unavailable_request_response "$request_id" 'the stored AgentQ record does not match the visible task'
+            return 6
+        fi
         if [ "$reconcile_accepted_rc" -ne 0 ] && [ "$reconcile_accepted_rc" -ne 1 ]; then
             fail 'cannot inspect Pueue while reconciling an AgentQ request'
         fi
@@ -7560,6 +7600,19 @@ doctor() {
     printf 'pueue=%s\n' "${pueue_version_output:-unavailable}" >&2
     pueued_version_output=$("$pueued_bin" --version 2>/dev/null) || true
     printf 'pueued=%s\n' "${pueued_version_output:-unavailable}" >&2
+    # How much state the data directory is holding.  Request records for tasks
+    # that were REMOVED are archived and their tombstones expire after 30 days
+    # (prune_request_tombstones), but a record for a task that was never removed
+    # has no expiry, on purpose: that record is what makes `submit` idempotent
+    # for its request id, and deleting it would let a retry enqueue a SECOND copy
+    # of the user's command.  Duplicate execution is a far worse failure than
+    # disk growth, so the number is PUBLISHED here instead of being silently
+    # reclaimed.  Counted with `find -maxdepth 1`, the same shape the pruner
+    # uses, so both agree on what "one record" is.
+    doctor_records=$(find "$request_directory" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ') || doctor_records=unavailable
+    doctor_tombstones=$(find "$request_tombstone_directory" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ') || doctor_tombstones=unavailable
+    printf 'records=%s\n' "${doctor_records:-unavailable}" >&2
+    printf 'tombstones=%s\n' "${doctor_tombstones:-unavailable}" >&2
 
     case "$platform_kind" in
         windows)

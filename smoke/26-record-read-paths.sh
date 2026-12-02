@@ -386,6 +386,38 @@ assert_json w6 '.state == "ambiguous"'
 assert_err_has w6 'multiple Pueue tasks share the AgentQ label'
 rm -f "$work/tasks.json"
 
+# W6b. A record whose TASK BINDING does not match the visible task.  Before
+#     0.1.61 this ONE condition got two answers: `lookup` and `remove` exited 2
+#     (protocol_error, documented as "change your arguments") while
+#     `wait`/`logs`/`status --task` exited 6 (unavailable).  The arguments are
+#     not the problem -- the stored metadata is -- so 6 is the honest answer and
+#     all five commands must give it.  Measured 2026-12-02 in the sandbox before
+#     the fix: lookup 2 with NO body, remove 2, the other three 6 with
+#     {"state":"unavailable"}.  No reason= line here: these are 6 paths, and the
+#     reason= line is the contract for exit 2 only.
+clear_runtime
+cat > "$work/tasks.json" <<'TASKS'
+{"tasks":{"1002":{"id":1002,"created_at":"2026-10-01T00:00:00Z","command":"true","label":"agentq:AQREAD-MISM-0000001","status":{"Done":{"result":"Success","exit_code":0}},"group":"agentq"}},"groups":{"agentq":{"status":"Running","parallel_tasks":1},"default":{"status":"Running","parallel_tasks":1}}}
+TASKS
+put_record AQREAD-MISM-0000001 accepted 1002 '"2026-09-29T00:00:00Z"'
+run_case w6b-lookup lookup AQREAD-MISM-0000001
+assert_rc w6b-lookup 6
+assert_json w6b-lookup '.state == "unavailable"'
+assert_json w6b-lookup '.request_id == "AQREAD-MISM-0000001"'
+run_case w6b-status status --task 1002
+assert_rc w6b-status 6
+assert_json w6b-status '.state == "unavailable"'
+run_case w6b-logs logs 1002
+assert_rc w6b-logs 6
+assert_json w6b-logs '.state == "unavailable"'
+run_case w6b-wait wait 1002
+assert_rc w6b-wait 6
+assert_json w6b-wait '.state == "unavailable"'
+run_case w6b-remove remove 1002
+assert_rc w6b-remove 6
+assert_json w6b-remove '.state == "unavailable"'
+rm -f "$work/tasks.json"
+
 # ------------------------------------------------- native-Windows jq (CRLF)
 # W7. A jq whose stdout is in TEXT MODE writes CRLF.  That is not a quirk of a
 #     bad build: the jq a Windows user gets from chocolatey is a native Windows

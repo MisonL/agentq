@@ -147,7 +147,7 @@ doctor
 | `3` | `lookup` 的 `not_found` / `not_started`——**都不是完成结果**，只可用相同参数与相同 request ID 重试 |
 | `4` | `ambiguous` 或 `removing` / `cancellation_pending`——服务端无法安全判断，**必须停止**，不得自动重试 |
 | `5` | 已移除（`wait`/`lookup` 的 `state: "removed"`；tombstone 保留期内可重复读到，不是一次性） |
-| `6` | 无法给出可信答案（`state: "unavailable"`）：`wait` 是终态不可确认（含**客户端预算耗尽**）；`logs` 是任务身份歧义或**任务已终态但日志文件不可用**；`status --task` 是任务身份歧义（0.1.24 起三者对同一状态给同一答案） |
+| `6` | 无法给出可信答案（`state: "unavailable"`）：`wait` 是终态不可确认（含**客户端预算耗尽**）；`logs` 是任务身份歧义或**任务已终态但日志文件不可用**；`status --task` 是任务身份歧义；`lookup`/`remove` 是**记录的实例绑定与当前可见任务不一致**（0.1.61 起；此前这两个命令误报 `2/protocol_error`）（0.1.24 起三者对同一状态给同一答案） |
 | `42-45` | Windows launcher（`agentq.ps1`；`sshp` 不产生这一组——它只有 2/127/130/255 与探针状态透传） |
 | `255` | ssh 传输故障——**唯一可重试**的一类（两份客户端都只对它重试） |
 | `127` | 客户端本机缺辅助命令（实测形态：Windows 编码路径缺 `iconv`/`base64`） |
