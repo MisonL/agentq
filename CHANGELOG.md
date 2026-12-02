@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.61](https://github.com/MisonL/agentq/releases/tag/v0.1.61)**（2026-12-02）— **破坏性变更**：`lookup`/`remove` 在「记录的实例绑定与当前可见任务不一致」时由 `2/protocol_error` 改为 `6/unavailable`，与 `wait`/`logs`/`status --task` 统一；`doctor` 新增 `records=`/`tombstones=`。
 - **[v0.1.60](https://github.com/MisonL/agentq/releases/tag/v0.1.60)**（2026-12-02）— 第一百一十五类：**0.1.59 的修复本身是错的**。它把每个 askpass 文件都拿去 `Process.Start` 启动，而 CreateProcess 跑不了 `#!/bin/sh`；真机上的 MSYS ssh 却能跑，于是**误拒了能工作的配置**——CI 的 windows job 上 `smoke/12` 两条「格式良好 askpass」全被拦在凭据守卫、从未到达 ssh。改为读头两字节、`#!` 开头豁免探测，只对非 shebang 文件真实启动。
 - **[v0.1.59](https://github.com/MisonL/agentq/releases/tag/v0.1.59)**（2026-12-02）— 第一百一十四类：`AGENTQ_ASKPASS` 不可启动时**两端给不同答案**。POSIX 有 `[ -x ]` 守卫本地退 2、不调 ssh；Windows 只检查「是常规非重解析文件」，于是放行把请求交给了 ssh。实测同一配置：POSIX 退 2 且 ssh 未被调用、Windows 退 2 但 **ssh 已被调用**（那个 2 来自空回复的 JSON 校验，凭据从未被校验）——**同码反行为**。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害参数、三流重定向、关闭 stdin、10 秒预算）。
 - **[v0.1.58](https://github.com/MisonL/agentq/releases/tag/v0.1.58)**（2026-11-30）— 第一百一十三类：`install-client.sh` 的一条注释**说反了行为**。它声称「显式空 `AGENTQ_CLIENT_BIN_DIR` 会被拒」，实测空值等于未设置、落到 `~/.local/bin`；真正被拒的只有 `--bin-dir ""`。注释已改正并写明这个区别为什么承重，`AGENTQ_CLIENT_BIN_DIR` 也补进了 usage 与 `clients.md`。
