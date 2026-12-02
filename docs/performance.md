@@ -434,3 +434,21 @@ Windows 的 6.2 秒对得上那台机器「每次协议读 30–78 秒」的旧�
 答案」，而 `lookup`/`remove` 答 `2/protocol_error`——后者在契约里意味着「改参数」。
 把 `lookup` 改成 `6` 是一次**契约变更**（调用方会开始看到一个新的码），所以留给下一次
 有意的破坏性变更一起做，不夹带在优化里。
+
+## 2026-12-02：Windows 客户端的 `AGENTQ_ASKPASS` 启动探测
+
+0.1.59 给 Windows 客户端加了 `AGENTQ_ASKPASS` 的可启动性探测（`Resolve-CredentialSource`），
+用来消除「POSIX 本地拒绝 / Windows 放行到 ssh」的分歧（见 `verification-status.md`）。
+它复用 `Resolve-SshPath` 对 `AGENTQ_SSH` 的既有探针形态，所以**性能画像也相同**：
+
+- **只在配置了 `AGENTQ_ASKPASS` 时才跑**。默认的密钥认证路径不付任何代价。
+- 探测是**一次真实启动**：无害 prompt 参数、三流重定向、stdin 为关闭的管道、10 秒预算、超时即 Kill。
+- 在本机实测（macOS + pwsh 7）：基线 `status` 约 2.7–4.1 s，配了 askpass 后约 4.3–6.1 s，
+  **额外 1–3 秒**，其中大部分是探针里那次进程启动，少数是 pwsh 自身的启动抖动。
+- 边界实测：一个 `cat > /dev/null` 形状（读 stdin 到 EOF）的 askpass **不会被误拒**（关闭的
+  stdin 管道立即给 EOF，这正是 `AGENTQ_SSH` 探针当初踩过的坑）；一个 `sleep 300` 的 askpass
+  在 10 秒预算内被 Kill 并退 2，不会挂住调用方。
+
+**为什么接受这个代价**：不加探测时两端给不同答案（POSIX `2`、Windows `255`，后者已经 dial 了
+ssh），违反 `CLAUDE.md` 的「两份客户端同一答案」。与 `AGENTQ_SSH` 探测相比，这是同一个数量级、
+同一个形状的成本；而它只在用户明确启用密码认证时才发生。

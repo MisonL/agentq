@@ -268,6 +268,29 @@ UTF-16LE（三组读字节全为 `FF FE` 开头），BOM 感知读取是**必需
 - `printf 'PowerShell parse FAILED: …'; exit 0` → `ok`（不误报）
 - `printf '  FAIL indented'; exit 0` → `ok`（第 0 列锚点生效）
 
+### 2026-12-02 `AGENTQ_ASKPASS` 不可启动时两端不一致（0.1.59 已修）
+
+`CLAUDE.md` 的硬约束是「两份客户端对同一输入必须给同一答案」。`docs/PLAN.md` 记过一条**从未实测**的疑似违反：`AGENTQ_ASKPASS` 指向无法启动的文件时，POSIX 本地拒绝、Windows 放行。
+
+**实测确认**（桩记录调用）：
+
+| 客户端 | 退出码 | 是否调用 ssh | 原因 |
+| --- | --- | --- | --- |
+| POSIX | 2 | **否** | `AGENTQ_ASKPASS is not executable`（`-x` 守卫） |
+| Windows（修复前） | 2 | **是** | 空回复的 JSON 校验失败——凭据根本没被校验过 |
+
+**两端退出码碰巧都是 2，但一个是本地拒绝、一个是已经发出了请求。** 这正是「同码反行为」，和 `smoke/35` 用第二判据抓的那类完全同形。
+
+**修法**：Windows 侧加真实启动探测（`AGENTQ_SSH` 探针的同形：无害参数、三流重定向、关闭 stdin、10 秒预算、超时 Kill），失败 `Stop-Credential` 退 2。修复后不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh。
+
+**红证**（`smoke/12` 新增 `askpass-not-launchable` 行，用既有的差分机制同时断言两端退出码、消息 token、以及「是否到达 ssh」）。把探测删掉、退回 0.1.58 行为后该行报：
+
+```
+ps-client twin whitespace-string [askpass-not-launchable]: windows-exit=255 windows-message windows-contacted-ssh
+```
+
+三个断言全中——**Windows 退 255（不是 2）、消息里没有 `AGENTQ_ASKPASS`、且确实调用了 ssh**。这比早先手工测到的「退 2」更准确：那次桩返回空、Windows 的 2 来自 JSON 校验失败；`smoke/12` 的桩返回 255，于是真实形态是 **POSIX 2 / Windows 255**，与 `PLAN.md` 的记载一字不差。恢复探测后 `cases=229` 通过。
+
 ### 2026-12-01 npm 复制器真的会留下旧版本文件（已修）
 
 `bin/agentq-skill.js` 是唯一会被 `npx agentq-skill` 执行的文件。`smoke/33` 的头部评论早就把「an install that never removes them」列为审计发现的缺陷，但当时的**修法只是给 `--check` 加了 extras 报告**——复制本身仍然只写当前 30 个文件，从不删除。

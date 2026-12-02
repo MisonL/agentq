@@ -1098,10 +1098,17 @@ HIT（`-ne` 不分大小写）；`{"probed_at":"<epoch>"}` 同样（`[int64]::Tr
 `resolve_agentq_temp_directory` 用 `pwd -P` 把 `/tmp` 解析成 `/private/tmp`，未设与设了行为
 相同）。
 
-另一类**同形但未修、也未实测**：`AGENTQ_ASKPASS` 指向一个没有执行位（POSIX）/无法启动
-（Windows 上的 `.ps1` 之类）的文件时，POSIX 客户端本地退 2（有 `-x` 守卫），Windows 客户端
-放行、到 ssh 才退 255。Windows 没有 POSIX 执行位的对应物，要判「能否启动」得照 `AGENTQ_SSH`
-那条 10 秒探针再做一份——代价与收益本轮未评估，记为边界而不是定论。（`AGENTQ_PASSWORD` /
+另一类**同形、0.1.59 已实测并修复**：`AGENTQ_ASKPASS` 指向一个无法启动的文件时，POSIX 客户端
+本地退 2（`-x` 守卫，不调 ssh），而 Windows 客户端此前只检查「是常规非重解析文件」，于是**放行**
+把请求交给了 ssh——同一份环境变量，两个客户端给了不同答案，违反 `CLAUDE.md` 的硬约束。
+
+**实测（2026-12-02）**：用一个 0644 的 `askpass.sh` 配一个记录调用的 ssh 桩——POSIX 退 2 且
+`ssh 未被调用`；Windows 退 2 但 `ssh 被调用了`（那个 2 来自空回复的 JSON 校验失败，不是凭据校验）。
+
+**修法**：Windows 侧照 `AGENTQ_SSH` 那条探针再做一份（真实启动、传一个无害 prompt 参数、三流重定向、
+关闭 stdin 管道、10 秒预算、超时即 Kill），失败则 `Stop-Credential` 退 2。**代价已评估并接受**：
+每次带 `AGENTQ_ASKPASS` 的调用多一次进程启动，无网络、无远端接触；与 `Resolve-SshPath` 的既有
+探测同形。修复后两向实测：不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh。（`AGENTQ_PASSWORD` /
 `AGENTQ_PASSWORD_PROMPT` 在 Windows 客户端上明确不支持并具名拒绝，那是有意的平台差异。）
 
 ### 2026-11-17 第二轮终审（7 个只读 agent + Orca Codex）——审的是 v0.1.31 本身

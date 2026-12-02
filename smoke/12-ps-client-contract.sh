@@ -1363,6 +1363,20 @@ checked)
         'AGENTQ_REMOTE_PLATFORM must be auto, unix, or windows' no -
     twin_strblank_case ssh-space AGENTQ_SSH ' ' 2 2 'AGENTQ_SSH' no -
     twin_strblank_case askpass-space AGENTQ_ASKPASS ' ' 2 2 'AGENTQ_ASKPASS' no -
+    # A REGULAR but non-launchable askpass.  POSIX answers this with `[ -x ]` and
+    # refuses locally; Windows has no execute bit, and until 0.1.59 it accepted
+    # ANY regular file -- so the same environment meant "refuse before dialling"
+    # on one side and "forward to ssh" on the other, which is the divergence
+    # CLAUDE.md forbids.  Measured 2026-12-02: both exited 2, but only POSIX had
+    # stayed local (Windows' 2 came from the empty reply failing JSON validation,
+    # so the credential was never checked at all).  `no` for the ssh column is
+    # what makes this case able to fail: without the launch probe Windows
+    # reaches the stub and the row reports windows-contacted-ssh.
+    twin_noexec_askpass="$work/twin-noexec-askpass"
+    printf '#!/bin/sh\necho pw\n' >"$twin_noexec_askpass"
+    chmod 644 "$twin_noexec_askpass"
+    twin_strblank_case askpass-not-launchable AGENTQ_ASKPASS "$twin_noexec_askpass" 2 2 \
+        'AGENTQ_ASKPASS' no -
     twin_strblank_case password-prompt-space AGENTQ_PASSWORD_PROMPT ' ' 2 2 \
         'AGENTQ_PASSWORD_PROMPT' no -
     twin_strblank_case config-space AGENTQ_CONFIG ' ' 2 2 \

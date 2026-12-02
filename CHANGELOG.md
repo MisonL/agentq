@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.59](https://github.com/MisonL/agentq/releases/tag/v0.1.59)**（2026-12-02）— 第一百一十四类：`AGENTQ_ASKPASS` 不可启动时**两端给不同答案**。POSIX 有 `[ -x ]` 守卫本地退 2、不调 ssh；Windows 只检查「是常规非重解析文件」，于是放行把请求交给了 ssh。实测同一配置：POSIX 退 2 且 ssh 未被调用、Windows 退 2 但 **ssh 已被调用**（那个 2 来自空回复的 JSON 校验，凭据从未被校验）——**同码反行为**。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害参数、三流重定向、关闭 stdin、10 秒预算）。
 - **[v0.1.58](https://github.com/MisonL/agentq/releases/tag/v0.1.58)**（2026-11-30）— 第一百一十三类：`install-client.sh` 的一条注释**说反了行为**。它声称「显式空 `AGENTQ_CLIENT_BIN_DIR` 会被拒」，实测空值等于未设置、落到 `~/.local/bin`；真正被拒的只有 `--bin-dir ""`。注释已改正并写明这个区别为什么承重，`AGENTQ_CLIENT_BIN_DIR` 也补进了 usage 与 `clients.md`。
 - **[v0.1.57](https://github.com/MisonL/agentq/releases/tag/v0.1.57)**（2026-11-29）— 第一百一十二类：`--version` **实现了但哪都没写**。它在两份客户端里都有、被设计成可脚本解析（代码注释原话），`--help`、`SKILL.md`、README 却全都提不到；`smoke/05` 验了输出格式、`smoke/12` 验了双端逐字一致，**只缺文档**。已补进两侧 usage 与 `SKILL.md` 的命令面。
 - **[v0.1.56](https://github.com/MisonL/agentq/releases/tag/v0.1.56)**（2026-11-29）— 第一百一十一类：退出码表**漏了三个可达的码**。普查发现客户端会 `return` 出 `255`（ssh 传输故障，**唯一可重试**的一类）与 `127`（本机缺 `iconv`/`base64`），并 `exit 130`（被信号终止），而表里只写了 `42-45`/`124`。`SKILL.md` 与 `CLAUDE.md` 两张表都补齐。
@@ -86,6 +87,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-02  **0.1.59 —— `AGENTQ_ASKPASS` 不可启动时两端不一致**（`docs/PLAN.md` 记为「未修、也未实测」的那条）。POSIX 用 `[ -x ]` 本地拒绝、不调 ssh；Windows 只验「是常规非重解析文件」，于是**放行**发出请求。实测用 0644 的 askpass 配记录调用的 ssh 桩：POSIX 退 2 + ssh 未调用；Windows 退 2 但 **ssh 已调用**（那个 2 是空回复的 JSON 校验失败，不是凭据校验）——**同码反行为**，违反 `CLAUDE.md` 的硬约束。Windows 侧补真实启动探测（`AGENTQ_SSH` 探针同形：无害 prompt 参数、三流重定向、关闭 stdin 管道、10 秒预算、超时 Kill），失败 `Stop-Credential` 退 2。**代价已评估**：带 ASKPASS 的调用多一次进程启动，无网络、无远端接触。
+  |  不可执行 → 两端都退 2 且都不调 ssh；可执行 → 两端都放行到 ssh；**红证**：删掉探测后 `smoke/12` 的 `askpass-not-launchable` 报 `windows-exit=255 windows-message windows-contacted-ssh`；`smoke/01` passed、`smoke/12` cases=229 passed
 
 2026-12-01  **修 npm 复制器的旧文件残留**：`bin/agentq-skill.js` 复制时只写当前 30 个文件、从不删旧版本留下的；`smoke/33` 的头部虽把 "an install that never removes them" 记为缺陷，但当时只给 `--check` 加了 extras 报告，**复制路径本身一直没修**。实测种入 `OLD-README.md` 与 `assets/unix/obsolete-asset.sh` 后复制，两者都残留、目录变 32 个文件。已补：复制后只遍历目标目录、只删常规文件、不跟随符号链接（遇到即 fail），逐条打印 `removed obsolete file:`。
   |  修复版 `smoke/33` → `cases=18` 通过；换回 HEAD 旧版报 **3 个失败**（残留/未出声/与 skill/ 不一致）；剪枝安全门（复制前必须已有 `SKILL.md`）红证：移回复制后报「新目录的用户文件被删」；`node --check` 通过；`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（4262s）**

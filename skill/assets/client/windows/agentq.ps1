@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.58"
+$script:ClientVersion = "0.1.59"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -703,6 +703,55 @@ function Resolve-CredentialSource {
         # here at all, so a user who set it clearly expected it to be used.
         if (![string]::IsNullOrEmpty($env:AGENTQ_PASSWORD_PROMPT)) {
             Stop-Credential "AGENTQ_ASKPASS and AGENTQ_PASSWORD_PROMPT are both set; set only one"
+        }
+
+        # Windows has no execute bit, so nothing here answers what the POSIX
+        # twin answers with `[ -x ]`.  What CAN be answered is whether the
+        # program launches at all -- and leaving that unanswered made the twins
+        # give DIFFERENT answers to the same input.  Measured 2026-12-02: a
+        # regular non-executable askpass file gave POSIX exit 2 ("AGENTQ_ASKPASS
+        # is not executable") before any ssh call, while this client accepted it
+        # and forwarded the request to ssh.  PLAN.md recorded that divergence as
+        # "not fixed and not measured"; this is the measurement and the fix.
+        #
+        # The probe is a REAL LAUNCH with a harmless prompt argument, because an
+        # askpass program has no `--version`-style argument it must honour the
+        # way ssh honours `-V`.  It costs one process and touches no remote host,
+        # and it is the same shape Resolve-SshPath uses for AGENTQ_SSH.
+        #
+        # `$($program)` rather than `$program:` -- a colon there would parse as
+        # a drive-qualified variable.
+        $askPassProbeError = $null
+        $askPassProbe = $null
+        try {
+            $askPassInfo = [System.Diagnostics.ProcessStartInfo]::new()
+            $askPassInfo.FileName = [System.IO.Path]::GetFullPath($program)
+            $askPassInfo.Arguments = '"AgentQ launch probe"'
+            $askPassInfo.UseShellExecute = $false
+            $askPassInfo.CreateNoWindow = $true
+            $askPassInfo.RedirectStandardOutput = $true
+            $askPassInfo.RedirectStandardError = $true
+            # stdin must be a CLOSED pipe, not this process's stdin: an askpass
+            # wrapper that reads to EOF would otherwise block until the budget
+            # fires and a perfectly launchable program would be refused.  Same
+            # measured hazard as the AGENTQ_SSH probe.
+            $askPassInfo.RedirectStandardInput = $true
+            $askPassProbe = [System.Diagnostics.Process]::Start($askPassInfo)
+            [void]$askPassProbe.StandardOutput.ReadToEndAsync()
+            [void]$askPassProbe.StandardError.ReadToEndAsync()
+            $askPassProbe.StandardInput.Close()
+            if (!$askPassProbe.WaitForExit(10000)) {
+                try { $askPassProbe.Kill() } catch { }
+                throw [System.TimeoutException]::new("did not exit within 10s")
+            }
+        } catch {
+            if (($null -ne $askPassProbe) -and (!$askPassProbe.HasExited)) {
+                try { $askPassProbe.Kill() } catch { }
+            }
+            $askPassProbeError = $_.Exception.Message
+        }
+        if ($null -ne $askPassProbeError) {
+            Stop-Credential "AGENTQ_ASKPASS cannot be launched: $($program): $askPassProbeError"
         }
 
         $script:CredentialSource = "askpass"
