@@ -89,6 +89,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-02  **补齐 `smoke/02` 与 `smoke/16` 的红证**（此前只剩这两条只有内部校准自检）。`16` 用 RFC 5737 的 TEST-NET-3 保留地址（文档专用）植入一个未跟踪文件：报 `1 violation(s) across 153 file(s)`、退出码 1、地址脱敏；删除后 152 文件、退出码 0，顺带证明它扫的是工作树而非 git 索引。`02` 把服务端 `fail()` 的 `reason=` 输出改成空操作：报 38 个失败、退出码 1；还原后 0。`./run-tests.sh` → **35 ran, 0 skipped, 0 partial, 0 failed（2683s）**
+  |  `smoke/16` 违规 → exit 1 / 清理 → exit 0；`smoke/02` 变异 → 38 failure / 还原 → exit 0
+
 2026-12-02  **0.1.60 —— 纠正 0.1.59 的 askpass 探测**。0.1.59 对所有 askpass 文件都做 `Process.Start` 启动探测，但 CreateProcess 跑不了 `#!/bin/sh`，而真机上的 MSYS ssh（Git Bash 9.9p1，`CLAUDE.md` 有实测）能跑 shebang 脚本——于是探测**误拒了可工作的配置**。证据是 CI 的 windows job：`smoke/12` 的「格式良好 askpass」（plain/space 两条，都是 shebang 脚本）全部在凭据守卫被拒、从未到达 ssh，job 变红。**误拒一个能用的配置，比它要预防的「到 ssh 才退 255」更糟。** 0.1.60 读文件头两字节，`#!` 开头即豁免探测（放行），只对非 shebang 文件真实启动。剩余分歧仅「shebang 脚本但没有执行位」——Windows 没有执行位属性，判不了，如实记为平台差异。
   |  shebang 且无 +x → 放行；无 shebang 的纯文本 → 本地拒绝；可执行程序 → 放行；`smoke/12` cases=229 通过
 
