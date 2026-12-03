@@ -611,7 +611,12 @@ while IFS='|' read -r twin_expected twin_fragment twin_args; do
     # would replace the check's positional parameters for everything after the
     # sweep.  The row IS an argv, so word splitting is the point.
     read -ra twin_argv <<< "$twin_args"
-    twin_run_pair "$twin_posix" "${twin_argv[@]}"
+    # `${arr[@]+"${arr[@]}"}` and not `"${arr[@]}"`: this check runs under
+    # `set -u` on bash 3.2 (what macOS ships), where expanding an EMPTY array
+    # aborts the whole script with "unbound variable" -- measured on 3.2.57.  A
+    # row whose third segment is empty is legitimate (a command with no
+    # arguments), so the row must run with no argv rather than kill the check.
+    twin_run_pair "$twin_posix" ${twin_argv[@]+"${twin_argv[@]}"}
     twin_problems=''
     [ "$twin_p_status" -eq "$twin_expected" ] || twin_problems="$twin_problems posix-exit=$twin_p_status"
     [ "$twin_w_status" -eq "$twin_expected" ] || twin_problems="$twin_problems windows-exit=$twin_w_status"
