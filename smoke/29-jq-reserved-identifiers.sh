@@ -153,21 +153,45 @@ printf '%s\n' '{"task_id":1,"state":"requested","created_at":"2026-01-01T00:00:0
 # Drive the whole command surface.  Exit codes are irrelevant -- the stub Pueue
 # makes most commands fail -- what matters is that every jq call the server
 # makes on the way is recorded.
+# Every invocation writes its OWN output, because the lower bound on the jq
+# call count alone cannot tell "the whole surface ran" from "one command ran and
+# the rest exited at argument parsing" -- a shrunken surface still clears a
+# threshold (noted by a static audit 2026-12-03).  Keeping the output also makes
+# a failure name the command that stopped producing anything.
 run_all() {
-    "$server" >/dev/null 2>&1 || true
-    "$server" --help >/dev/null 2>&1 || true
-    "$server" status >/dev/null 2>&1 || true
-    "$server" doctor >/dev/null 2>&1 || true
-    "$server" lookup "jq-reserved-probe-0001" >/dev/null 2>&1 || true
-    "$server" wait 0 >/dev/null 2>&1 || true
-    "$server" logs 0 --tail all >/dev/null 2>&1 || true
-    "$server" cancel 1 >/dev/null 2>&1 || true
-    "$server" wait 1 >/dev/null 2>&1 || true
-    "$server" remove 0 >/dev/null 2>&1 || true
+    mkdir -p "$work/surface"
+    "$server" >"$work/surface/bare" 2>&1 || true
+    "$server" --help >"$work/surface/help" 2>&1 || true
+    "$server" status >"$work/surface/status" 2>&1 || true
+    "$server" doctor >"$work/surface/doctor" 2>&1 || true
+    "$server" lookup "jq-reserved-probe-0001" >"$work/surface/lookup" 2>&1 || true
+    "$server" wait 0 >"$work/surface/wait0" 2>&1 || true
+    "$server" logs 0 --tail all >"$work/surface/logs" 2>&1 || true
+    "$server" cancel 1 >"$work/surface/cancel" 2>&1 || true
+    "$server" wait 1 >"$work/surface/wait1" 2>&1 || true
+    "$server" remove 0 >"$work/surface/remove" 2>&1 || true
     "$server" submit --workdir "$work/workdir" --label smoke \
-        --request-id "jq-reserved-submit-0001" -- true >/dev/null 2>&1 || true
+        --request-id "jq-reserved-submit-0001" -- true >"$work/surface/submit" 2>&1 || true
 }
 run_all
+
+surface_missing=0
+for surface_name in bare help status doctor lookup wait0 logs cancel wait1 remove submit; do
+    if [ ! -s "$work/surface/$surface_name" ]; then
+        printf 'jq-reserved-identifiers: %s produced no output at all; the command surface shrank\n' \
+            "$surface_name" >&2
+        surface_missing=$((surface_missing + 1))
+    fi
+done
+# `doctor` is the one whose output shape is asserted, so the surface check cannot
+# pass on eleven copies of the same usage error.
+if ! grep -q '^agentq=' "$work/surface/doctor" 2>/dev/null; then
+    printf 'jq-reserved-identifiers: doctor did not report its version line; the surface is not exercising it\n' >&2
+    surface_missing=$((surface_missing + 1))
+fi
+if [ "$surface_missing" -gt 0 ]; then
+    exit 1
+fi
 
 invocations=$(tr -cd '\0' <"$work/jq-argv" | wc -c | tr -d ' ')
 if [ "$invocations" -lt 5 ]; then

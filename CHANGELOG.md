@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.65](https://github.com/MisonL/agentq/releases/tag/v0.1.65)**（2026-12-03）— 收尾审查留下的三项：远端退出 `254` 不再被误当作传输故障重试（用标记文件跨子 shell 传递分类）；服务端 `request_metadata_has_case_alias` 补空数组守卫（bash 3.2 下会退 127）；`iconv`/`base64` 缺失改为受控消息而非原始 shell 报错。
 - **[v0.1.64](https://github.com/MisonL/agentq/releases/tag/v0.1.64)**（2026-12-03）— 修三处三方不一致：服务端逐次校验 `--label`（`--label agentq:x --label ok` 曾绕过保留前缀）；两个客户端不再为**显式空**的 `--request-id` 自动生成；PowerShell 拒绝非 ASCII 的命令/选项词（开尔文符号曾被折叠成 `k` 而执行）。
 - **[v0.1.63](https://github.com/MisonL/agentq/releases/tag/v0.1.63)**（2026-12-03）— **修 0.1.61 引入的回归**：`mark_request_removed` 的恢复分支里 `exit $?` 写成了独立语句，导致该分支无条件以 **0 + 空 stdout** 退出；同时 `removing` 记录的绑定不可信不再折成 `2`，背景收敛改为跳过。
 - **[v0.1.62](https://github.com/MisonL/agentq/releases/tag/v0.1.62)**（2026-12-02）— 发布卫生：`v0.1.61` 的 tag 指向的提交漏了版本索引行，其 release 校验因此失败；不重写已推送的 tag，改为以 0.1.62 重新过门。（代码与 0.1.61 相同。）
@@ -92,6 +93,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-03  **0.1.65 —— 审查遗留项收尾**。① 重试循环曾把 `254` 当作自己的「传输丢失」哨兵，于是**远端命令自己退 254** 也被重试、最终报成 `255`，而 Windows 孪生原样透传 254——同一输入两个答案，且非 255 被重试。分类改由**父进程创建的标记文件**承载（命令替换里设的变量传不出来）。② `request_metadata_has_case_alias` 的 `"${entries[@]}"` 在空数组 + `set -u` 下会让 bash 3.2 以 **127** 终止（实测 3.2.57），而 127 是客户端专用码；补 `${#entries[@]}` 守卫。③ 缺 `iconv`/`base64` 时不再漏出 shell 原始诊断，改为受控消息（退出码保持 `2`，与同一文件的既有分支一致），并把文档里「`agentq` 客户端缺辅助命令退 127」的说法改正。 ④ `smoke/29` 过去只要求 jq 调用数达到下界，命令面收缩也照样通过；现逐条断言 11 个调用各自有输出、且 `doctor` 报出版本行。
+  |  `smoke/05` 新增远端 254 透传与传输重试两例（旧客户端：`exit 255` 且被重试）；`smoke/29` 的 surface 检查以「移除 doctor」红证
 
 2026-12-03  **0.1.64 —— 三处三方不一致**。① 服务端只校验**最后一个** `--label`（`label=$2` 覆盖），所以 `--label agentq:x --label ok` 被接受（实测 exit 0、任务建成），而两份客户端逐次拒绝——绕过客户端直接 ssh 就能植入保留前缀。现逐次校验。② 两个客户端对**显式空** `--request-id ""` 自动生成并转发，服务端却拒绝空值：同一 argv 在客户端是「生成」、在服务端是「非法」。现只有**缺省**该参数才生成。③ PowerShell 的 `switch`/`-eq` 折叠 Unicode 大小写，`loo` + U+212A + `up` 会被当成 `lookup` 执行，而 POSIX 按字节比较直接拒绝；现两侧都拒绝非 ASCII 的命令词与选项词。
   |  `smoke/03` 与 `smoke/35` 各加用例并对旧版本红证（旧服务端 exit 0 建任务；旧 PS 客户端 `2 of 113 disagree`）

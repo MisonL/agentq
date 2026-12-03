@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.64'
+agentq_client_version='0.1.65'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -2854,6 +2854,13 @@ run_platform_probe() {
             if [ -s "$platform_probe_log_file" ]; then
                 if ssh_transport_error "$platform_probe_log_file"; then
                     platform_probe_status=254
+                    # Side channel for the caller above (see its comment): the
+                    # command substitution cannot return a variable.  The caller
+                    # truncates the marker before each attempt and tests `-s`,
+                    # so this must WRITE a byte -- writing nothing would read as
+                    # "no transport failure" and the client would stop retrying
+                    # (measured while building this: exit 254, zero retries).
+                    printf 'transport-lost\n' >"${platform_probe_transport_marker:-/dev/null}" 2>/dev/null || true
                 fi
                 write_ssh_diagnostic_metadata "$platform_probe_log_file"
             fi
@@ -2965,15 +2972,33 @@ run_platform_probe_with_recovery() {
     platform_probe_command=$1
     platform_probe_recovery_stdin=${2:-}
     platform_probe_attempt=0
+    # A marker FILE, not a status value.  The probe runs inside a command
+    # substitution, so a variable it sets cannot come back out -- and the status
+    # alone cannot say "transport lost" without colliding with a remote command
+    # that happens to exit 254: the loop treated that as its own sentinel,
+    # retried a non-transport failure, and finally reported 255, while the
+    # Windows twin passed 254 through (measured 2026-12-03 with a stub ssh whose
+    # remote exits 254: POSIX retried then 255, Windows 254).  The path is
+    # created HERE, before the subshell, so the probe can write it and this
+    # frame can read it.
+    platform_probe_transport_marker=$(mktemp "${TMPDIR:-/tmp}/agentq-platform-transport.XXXXXX") ||
+        fail 'cannot create the platform probe transport marker'
+    # mktemp(3) already yields 0600; the chmod is belt and braces for a platform
+    # whose mktemp does not.
+    chmod 600 "$platform_probe_transport_marker" 2>/dev/null || true
+    trap 'rm -f "$platform_probe_transport_marker"' EXIT HUP INT TERM
 
     while :; do
+        : >"$platform_probe_transport_marker" || true
         if platform_probe_output=$(run_platform_probe "$platform_probe_command" "$platform_probe_recovery_stdin"); then
             platform_probe_status=0
         else
             platform_probe_status=$?
         fi
 
-        if [ "$platform_probe_status" -ne 254 ]; then
+        # 254 AND the marker means "the transport died", which is retryable.
+        # 254 without it is a remote status and is passed through untouched.
+        if [ "$platform_probe_status" -ne 254 ] || [ ! -s "$platform_probe_transport_marker" ]; then
             printf '%s\n' "$platform_probe_output"
             return "$platform_probe_status"
         fi
@@ -3848,6 +3873,13 @@ build_windows_remote_command() {
         return "$windows_argument_status"
     fi
     windows_argument_require_existing_file "$remote_argument_file" || return $?
+    # Probed BEFORE the pipe, not after it: without this the shell itself writes
+    # `<line>: base64: command not found` onto our stderr and `fail` reports 2,
+    # so the caller saw raw shell noise for a missing helper command instead of
+    # the controlled message the 127 contract promises (measured 2026-12-03).
+    if ! command -v base64 >/dev/null 2>&1; then
+        fail 'cannot encode the Windows argument stream; base64 is required'
+    fi
     base64 < "$remote_argument_file" > "$remote_input_file" || fail 'cannot encode the Windows argument stream'
     windows_argument_require_file "$remote_argument_file" || return $?
     windows_argument_require_file "$remote_input_file" || return $?
@@ -3859,7 +3891,20 @@ build_windows_remote_command() {
     # -File parameter binder receives the base64 payload. Use an encoded
     # wrapper that reads stdin explicitly, then invokes the protected launcher.
     windows_launcher_wrapper='$ProgressPreference = "SilentlyContinue"; $maximumArgumentPayloadCharacters = 1048576; $payloadStream = [Console]::OpenStandardInput(); $payloadBuilder = [System.Text.StringBuilder]::new(); while ($true) { $payloadReadByte = $payloadStream.ReadByte(); if ($payloadReadByte -lt 0) { break }; if (($payloadBuilder.Length + 1) -gt $maximumArgumentPayloadCharacters) { [Console]::Error.WriteLine("agentq: Windows argument payload exceeds $maximumArgumentPayloadCharacters characters"); [Console]::Error.WriteLine("agentq-exit:2"); exit 2 }; [void]$payloadBuilder.Append([char]$payloadReadByte) }; $payload = $payloadBuilder.ToString(); & "C:\ProgramData\AgentQ\agentq-launcher.ps1" -ArgumentsBase64 $payload; $launcherExitCode = Get-Variable -Name LASTEXITCODE -ErrorAction SilentlyContinue; if ($null -eq $launcherExitCode) { [Console]::Error.WriteLine("agentq-exit:1"); exit 1 }; $agentqLauncherExit = [int]$launcherExitCode.Value; [Console]::Error.WriteLine("agentq-exit:$agentqLauncherExit"); exit $agentqLauncherExit'
-    windows_launcher_encoded=$(encode_windows_powershell "$windows_launcher_wrapper") || fail 'cannot encode the Windows AgentQ launcher wrapper; iconv and base64 are required'
+    # 2 with a message, matching probe_native_windows_platform's existing
+    # branch for the same condition -- 127 is what `sshp` uses for a missing
+    # REMOTE dependency, and this client has no 127 producer.  The important
+    # part is that the helper's own `return 127` is TRANSLATED rather than
+    # folded into the generic message: this path used to report the blanket
+    # "cannot encode" text for a missing base64, and the raw shell diagnostic
+    # leaked for a missing tool at the pipe (noted 2026-12-03).
+    windows_launcher_encode_status=0
+    windows_launcher_encoded=$(encode_windows_powershell "$windows_launcher_wrapper") || windows_launcher_encode_status=$?
+    if [ "$windows_launcher_encode_status" -eq 127 ]; then
+        fail 'cannot encode the Windows AgentQ launcher wrapper; iconv and base64 are required'
+    fi
+    [ "$windows_launcher_encode_status" -eq 0 ] ||
+        fail 'cannot encode the Windows AgentQ launcher wrapper'
     [ -n "$windows_launcher_encoded" ] || fail 'cannot encode the Windows AgentQ launcher wrapper'
     remote_command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $windows_launcher_encoded"
 }

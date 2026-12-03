@@ -1938,6 +1938,54 @@ elif ! grep -qF 'wait budget of 1 seconds elapsed' "$work/budget.err"; then
     failures=$((failures + 1))
 fi
 # The same budget must NOT be reported as a remote failure: exit 6 is local, and
+# --- a REMOTE exit 254 is not a lost transport (2026-12-03) ----------------
+# The retry loop used 254 as its own "transport lost" sentinel, so a remote
+# command that exited 254 was retried and finally reported as 255, while the
+# Windows twin passed 254 through: one input, two answers, and a non-255 code
+# retried -- which the contract forbids.  The classification now travels in a
+# marker file because the probe runs inside a command substitution.
+cat >"$work/bin/ssh-remote-254" <<'SH'
+#!/bin/sh
+exit 254
+SH
+cat >"$work/bin/ssh-transport-dead" <<'SH'
+#!/bin/sh
+prev=; log=
+for a in "$@"; do [ "$prev" = "-E" ] && log=$a; prev=$a; done
+line='ssh: connect to host smoke-host port 22: Connection refused'
+[ -n "$log" ] && printf '%s\n' "$line" >>"$log"
+printf '%s\n' "$line" >&2
+exit 255
+SH
+chmod 700 "$work/bin/ssh-remote-254" "$work/bin/ssh-transport-dead"
+
+remote254_status=0
+AGENTQ_SSH="$work/bin/ssh-remote-254" AGENTQ_HOST=smoke-host AGENTQ_CONFIG="$work/absent-config" \
+    "$client" status >"$work/r254.out" 2>"$work/r254.err" || remote254_status=$?
+if [ "$remote254_status" -ne 254 ]; then
+    printf 'a remote exit 254 was not passed through: exit %s (expected 254), stderr: %s\n' \
+        "$remote254_status" "$(head -1 "$work/r254.err")" >&2
+    failures=$((failures + 1))
+fi
+if grep -q 'retrying' "$work/r254.err"; then
+    printf 'a remote exit 254 was retried as a lost transport\n' >&2
+    failures=$((failures + 1))
+fi
+
+transport_status=0
+AGENTQ_OPERATION_RETRY_DELAY=1 AGENTQ_OPERATION_RETRY_ATTEMPTS=2 \
+    AGENTQ_SSH="$work/bin/ssh-transport-dead" AGENTQ_HOST=smoke-host AGENTQ_CONFIG="$work/absent-config" \
+    "$client" status >"$work/tr.out" 2>"$work/tr.err" || transport_status=$?
+if [ "$transport_status" -ne 255 ]; then
+    printf 'a dead transport did not end at 255: exit %s\n' "$transport_status" >&2
+    failures=$((failures + 1))
+fi
+if ! grep -q 'retrying' "$work/tr.err"; then
+    printf 'a dead transport was not retried (the marker channel is broken)\n' >&2
+    failures=$((failures + 1))
+fi
+cases=$((cases + 2))
+
 # forwarding a reason line would tell the caller to stop retrying a task that is
 # still running for a reason that came from this side of the wire.
 if grep -qF 'remote failure reason:' "$work/budget.err"; then
