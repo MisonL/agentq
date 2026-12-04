@@ -97,7 +97,24 @@ without `HOME` set), and anything else — including `--check`, which belongs to
 the *client* installer above — is refused with exit `2` rather than ignored. It
 used to ignore argv entirely, so `--check` performed a full, irreversible install.
 
-### npm (getting the files for a version, not installing AgentQ)
+### npm (packaged, **not yet published**)
+
+Measured against the registry, not the workflow log: `npm view agentq-skill
+version` answers **404 Not Found**. Publishing needs an `NPM_TOKEN` repository
+secret that does not exist today, so `npm.yml` stops after verifying the pack
+(see its own comment) and nothing has ever reached the registry. The workflow is
+green because it is a gate that reports "no credential" as a pass, not a failure.
+
+Until a credential is configured, install from this repository:
+
+```sh
+git clone https://github.com/MisonL/agentq.git
+node agentq/bin/agentq-skill.js --dest ~/.agents/skills/agentq
+```
+
+Once `NPM_TOKEN` exists, the same tag run publishes with no change to the
+workflow, and the commands below become the short path. Until then, treat them
+as the intended interface rather than an available one:
 
 `agentq-skill` on npm carries the same 30 files plus a copier:
 
