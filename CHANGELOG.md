@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.69](https://github.com/MisonL/agentq/releases/tag/v0.1.69)**（2026-12-05）— 修 0.1.68 在 Windows PowerShell 5.1 上的回归：`$IsWindows` 在 5.1 里是 `$null`，`!$IsWindows` 为真，于是调了 .NET Framework 没有的 `SetUnixFileMode`，临时文件建不出来、客户端在探测前就挂了。改成能力探测（反射找方法 + `PlatformID::Unix`）。
 - **[v0.1.68](https://github.com/MisonL/agentq/releases/tag/v0.1.68)**（2026-12-05）— `sshp` 改为后台 `ssh` + `wait`（`kill -TERM <pid>` 此前要等远端命令结束才退 130、临时文件也推迟清理）；PowerShell 侧临时文件从 0644 收窄到 0600；POSIX 安装器回收「空锁」前先读元数据里的 pid，活着的持有者不再被抢锁。
 - **[v0.1.67](https://github.com/MisonL/agentq/releases/tag/v0.1.67)**（2026-12-04）— 评审轮修复：锁初始化失败不再留下自己的空目录；`removing` 记录的归档失败改为 `6`（此前会退 `2 invalid AgentQ task id`）；`replay_requested_at` 补 `local`；`run-tests.sh` 增加 `cases=0` 判负；`smoke/18/26/27` 加用例下界、`smoke/34` 补引用式链接与扫描下界、`smoke/35` 补绝对期望（两端同时坏掉不再算通过）、`smoke/33` 的重置不再吞错。
 - **[v0.1.66](https://github.com/MisonL/agentq/releases/tag/v0.1.66)**（2026-12-04）— POSIX 客户端的临时文件改放**私有的 0700 目录**（此前直接在共享 `$TMPDIR`，缺 sticky 位时 askpass 程序可被换掉）；`smoke/01` 把资产列表当命令行参数的三处改为数组视图（路径含空格/通配符时曾扫错文件或直接失败）；三处 `[A-Za-z]` 匹配固定 `LC_ALL=C`。
@@ -96,6 +97,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-05  **0.1.69 —— 0.1.68 的 Windows PowerShell 5.1 回归**。0.1.68 用 `!$IsWindows` 判断「是否 Unix」，而 `$IsWindows` 是 PowerShell Core 才有的自动变量，在 5.1 里是 `$null`，取反为真，于是 5.1 上执行了 .NET Framework 不存在的 `[System.IO.File]::SetUnixFileMode`：临时文件根本没建出来，客户端在发出探测之前就失败。CI 的 5.1 作业实测报 `expected message missing: remote dependency probe`——即上一版在 Windows 5.1 上完全不可用，而本机（pwsh 7/macOS）是绿的。现在改为**能力探测**：反射找 `SetUnixFileMode(string, UnixFileMode)` 重载，存在且 `PlatformID::Unix` 才调用；参数用 `[object[]]` 而不是 `@(...)`（PowerShell 会把元素包成 PSObject，反射调用拒绝）。
+  |  `smoke/19` 157 例、`smoke/12` 229 例；macOS pwsh 实测临时文件 `-rw-------`
 
 2026-12-05  **0.1.68 —— sshp 与安装器的三处时效/权限问题**。① `sshp` 的 `run_ssh_logged` 前台跑 `ssh`，而 shell 只在前台命令返回后才执行 trap，所以 `kill -TERM <sshp-pid>` 要等远端命令跑完才退 130、临时文件也推迟清理；终端 Ctrl-C 看不出这个差别（信号发给整个进程组）。改为 `&` + `wait` 并在 `cleanup_ssh_runtime` 里 kill+reap，与同伴 `agentq` 客户端早已采用的写法一致。② `sshp.ps1` 的 `New-TemporaryPath` 用 `[File]::Open` 建文件后不收窄权限，umask 022 下是 0644（实测 pwsh 7.5/macOS：`-rw-r--r--`），而 POSIX 孪生先 `umask 077` 再 `mktemp -d`；现于写入任何内容前设成 0600（Windows 继承每用户 TEMP ACL，故仅 Unix 分支）。③ POSIX 安装器回收「无 pid 空锁」只看目录 mtime，「再确认」是同一谓词再跑一遍，还会把 `.agentq-lock-metadata.*` 临时文件当自家残留删掉——那里面正是写入方的 pid+身份。挂起或被 SIGSTOP 的安装器一旦让目录过龄，锁就被抢，两个安装器可同时进行。现在删之前先读，发现持有者活着就原样返回（调用方报「already in progress」）。
   |  `smoke/19` 157 例、`smoke/11` 57 例、`smoke/01` 通过；PS 临时文件实测 `-rw-------`

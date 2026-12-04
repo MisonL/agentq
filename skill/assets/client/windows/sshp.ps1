@@ -262,11 +262,32 @@ function New-TemporaryPath {
             # this client states.  Windows inherits a per-user temp ACL, so the
             # narrowing is Unix-only -- and `$IsWindows` is absent only on
             # PowerShell 5.1, which this client refuses anyway.
-            if (!$IsWindows) {
-                [System.IO.File]::SetUnixFileMode(
-                    $candidate,
-                    [System.IO.UnixFileMode]'UserRead, UserWrite'
-                )
+            # Capability probe, NOT `$IsWindows`: that automatic variable does
+            # not exist in Windows PowerShell 5.1, where it is $null, so
+            # `!$IsWindows` is TRUE and this called a method .NET Framework does
+            # not have -- the temporary file was never created and the client
+            # died before its probe (measured in CI 2026-12-05: "expected message
+            # missing: remote dependency probe" on the 5.1 job).  Asking the
+            # binary whether the method and a Unix platform exist works on both
+            # interpreters and needs no version check.
+            $setUnixMode = [System.IO.File].GetMethods() |
+                Where-Object { $_.Name -eq 'SetUnixFileMode' } |
+                Where-Object {
+                    $modeParameters = $_.GetParameters()
+                    $modeParameters.Count -eq 2 -and
+                        $modeParameters[0].ParameterType -eq [string]
+                } |
+                Select-Object -First 1
+            if ($null -ne $setUnixMode -and
+                [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix) {
+                $unixModeType = $setUnixMode.GetParameters()[1].ParameterType
+                # A typed object[] rather than `@(...)`: PowerShell wraps array
+                # elements in PSObject, and reflection's Invoke rejects the
+                # wrapper ("PSObject cannot be converted to System.String").
+                $unixModeArguments = [object[]]::new(2)
+                $unixModeArguments[0] = [string]$candidate
+                $unixModeArguments[1] = [System.Enum]::Parse($unixModeType, 'UserRead, UserWrite')
+                $setUnixMode.Invoke($null, $unixModeArguments) | Out-Null
             }
             try {
                 Assert-NonReparseTemporaryFilePath -Path $candidate
