@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.70](https://github.com/MisonL/agentq/releases/tag/v0.1.70)**（2026-12-05）— Windows 安装器两处：预置二进制分支的空 `catch { }` 收窄为「只有哈希不符才回落到下载」（磁盘满/ACL 拒绝不再伪装成版本不符），事务目录名从 `$PID` 改为每轮随机 token（PID 复用不再把可自愈的重跑变成硬停）。
 - **[v0.1.69](https://github.com/MisonL/agentq/releases/tag/v0.1.69)**（2026-12-05）— 修 0.1.68 在 Windows PowerShell 5.1 上的回归：`$IsWindows` 在 5.1 里是 `$null`，`!$IsWindows` 为真，于是调了 .NET Framework 没有的 `SetUnixFileMode`，临时文件建不出来、客户端在探测前就挂了。改成能力探测（反射找方法 + `PlatformID::Unix`）。
 - **[v0.1.68](https://github.com/MisonL/agentq/releases/tag/v0.1.68)**（2026-12-05）— `sshp` 改为后台 `ssh` + `wait`（`kill -TERM <pid>` 此前要等远端命令结束才退 130、临时文件也推迟清理）；PowerShell 侧临时文件从 0644 收窄到 0600；POSIX 安装器回收「空锁」前先读元数据里的 pid，活着的持有者不再被抢锁。
 - **[v0.1.67](https://github.com/MisonL/agentq/releases/tag/v0.1.67)**（2026-12-04）— 评审轮修复：锁初始化失败不再留下自己的空目录；`removing` 记录的归档失败改为 `6`（此前会退 `2 invalid AgentQ task id`）；`replay_requested_at` 补 `local`；`run-tests.sh` 增加 `cases=0` 判负；`smoke/18/26/27` 加用例下界、`smoke/34` 补引用式链接与扫描下界、`smoke/35` 补绝对期望（两端同时坏掉不再算通过）、`smoke/33` 的重置不再吞错。
@@ -97,6 +98,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-05  **0.1.70 —— Windows 安装器的两处吞错与命名**。① 预置 Pueue 二进制那条分支把 `Assert-Sha256` 与 `Install-StageAsset` 包在一个**空 `catch { }`** 里，于是磁盘满、ACL 拒绝、拷贝失败全被当成「这个预置件不是我们的版本」而静默回落到联网下载：操作者看到的是网络拉取，而文档承诺的离线预置路径悄悄失效。现在只有**哈希不符**才回落，拷贝失败照 POSIX 孪生的做法直接失败。② 事务目录名由 `$PID` 派生，PID 复用会让上一轮的同名残留把这一轮变成 `transaction path already exists` 硬停；改为每轮随机的 8 位 token（POSIX 侧早已用 mktemp 随机名，两侧漂移了）。
+  |  `smoke/13` 9 例、`smoke/01` 通过；PowerShell AST 解析 ok
 
 2026-12-05  **0.1.69 —— 0.1.68 的 Windows PowerShell 5.1 回归**。0.1.68 用 `!$IsWindows` 判断「是否 Unix」，而 `$IsWindows` 是 PowerShell Core 才有的自动变量，在 5.1 里是 `$null`，取反为真，于是 5.1 上执行了 .NET Framework 不存在的 `[System.IO.File]::SetUnixFileMode`：临时文件根本没建出来，客户端在发出探测之前就失败。CI 的 5.1 作业实测报 `expected message missing: remote dependency probe`——即上一版在 Windows 5.1 上完全不可用，而本机（pwsh 7/macOS）是绿的。现在改为**能力探测**：反射找 `SetUnixFileMode(string, UnixFileMode)` 重载，存在且 `PlatformID::Unix` 才调用；参数用 `[object[]]` 而不是 `@(...)`（PowerShell 会把元素包成 PSObject，反射调用拒绝）。
   |  `smoke/19` 157 例、`smoke/12` 229 例；macOS pwsh 实测临时文件 `-rw-------`

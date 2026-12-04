@@ -32,7 +32,7 @@ $expectedClientHash = "28b0756d54ec16ce13d78b251d086aa62e0057089cb27f793cd649f97
 $expectedDaemonHash = "aafa05e2f26cda9aff3eeb9be261e8f9f67752d1e9bb7fbcb47318e35c52ab1d"
 $releaseVersion = "4.0.4"
 $releaseBaseUrl = "https://github.com/Nukesor/pueue/releases/download/v$releaseVersion"
-$agentqVersion = "0.1.69"
+$agentqVersion = "0.1.70"
 $clientAssetName = "pueue-x86_64-pc-windows-msvc.exe"
 $daemonAssetName = "pueued-x86_64-pc-windows-msvc.exe"
 $gitBashPath = $null
@@ -2076,11 +2076,26 @@ function Copy-VerifiedPueueBinary {
     $existingBinaryItem = Get-Item -LiteralPath $ExistingPath -Force -ErrorAction SilentlyContinue
     if ($null -ne $existingBinaryItem) {
         Assert-NonReparseFilePath -Path $ExistingPath -Description "existing Pueue binary source"
+        # Only a HASH MISMATCH falls through to the download.  The old shape
+        # wrapped both calls in one empty `catch { }`, so a full disk, an ACL
+        # refusal or a failed copy inside Install-StageAsset was reported as
+        # "this staged binary is not ours, download it instead": the operator
+        # saw a network fetch start for no reason, and the documented offline
+        # pre-stage path silently stopped working.  The POSIX installer has
+        # always drawn this line (hash mismatch -> download, copy failure ->
+        # fail); this is the same line.
+        $stagedHashMatches = $false
         try {
             Assert-Sha256 -Path $ExistingPath -Expected $ExpectedHash
+            $stagedHashMatches = $true
+        } catch {
+            # Recorded, not swallowed: the message is kept for the download
+            # path's log so the reason the stage was skipped is on the record.
+            Write-Verbose "staged binary failed its hash check: $($_.Exception.Message)"
+        }
+        if ($stagedHashMatches) {
             Install-StageAsset -SourcePath $ExistingPath -DestinationPath $DestinationPath
             return
-        } catch {
         }
     }
 
@@ -3058,9 +3073,16 @@ if (($null -eq $existingRootItem) -and ($null -ne $existingLegacyConfigItem)) {
     Assert-ManagedPueueConnection -ClientPath $legacyClientPath -ConfigPath $legacyConfigPath -DaemonPath $legacyDaemonPath -Description "Legacy"
 }
 
-$stageRootDirectory = Join-Path $parentDirectory (".$rootName.stage.$PID")
-$backupRootDirectory = Join-Path $parentDirectory (".$rootName.backup.$PID")
-$failedRootDirectory = Join-Path $parentDirectory (".$rootName.failed.$PID")
+# A RANDOM token, not $PID.  With the pid in the name, a leftover from a killed
+# run of a process that happened to reuse the number turned the next run into a
+# hard stop ("transaction path already exists") instead of something the crash
+# scan could see and a re-run could heal -- the POSIX installer moved to mktemp
+# names for exactly this reason and the twins drifted.  The token is per-run and
+# per-process, so two concurrent installers cannot collide either.
+$transactionToken = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$stageRootDirectory = Join-Path $parentDirectory (".$rootName.stage.$transactionToken")
+$backupRootDirectory = Join-Path $parentDirectory (".$rootName.backup.$transactionToken")
+$failedRootDirectory = Join-Path $parentDirectory (".$rootName.failed.$transactionToken")
 Assert-NonReparseDirectoryPath -Path $parentDirectory -Description "AgentQ transaction parent"
 foreach ($path in @($stageRootDirectory, $backupRootDirectory, $failedRootDirectory)) {
     Assert-NonReparseArtifactPath -Path $path -Description "AgentQ transaction path" -AllowMissing
