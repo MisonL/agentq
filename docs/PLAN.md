@@ -174,7 +174,7 @@ launcher 端到端，见 W5 条目末）。**Windows 侧的升级回滚已于 20
 | **NTFS reparse 点语义**（此前记「未测 reparse 点本身」） | 从**已发布资产** `client/windows/agentq.ps1` 经 PowerShell AST **逐字抽出** `Test-NonReparseWindowsFilePath` 的函数体（不是副本，是发行版里的那份），在真机上造 fixture：普通目录／普通文件／**目录 junction**（`mklink /J`）／junction 下的文件／**文件符号链接**（`New-Item -ItemType SymbolicLink`），跑 8 个用例 | **8/8 符合预期**：普通文件 True；普通目录、junction 本身、junction **之下**的文件、文件符号链接、缺失文件、空串、普通目录里的缺失文件全部 False。fixture 自证属性：junction `container=True reparse=True`、文件符号链接 `container=False reparse=True`。**变异 3/3 被抓**（M2 最初 MISSED——是**用例缺口**：没有「非目录叶子重解析点」这一形态，补上文件符号链接用例后被抓） |
 | **客户端安装器真机行为**（`client/windows/install-client.ps1`，此前只有 `10` 的两条源码不变量） | 在真机上真正运行安装器 | 安装 **exit 0**；`-Check` 双向断言；**ACL 已核实**（`CodexSandboxUsers` 不再出现、`AuthenticatedUsers : ReadAndExecute`）——即 `chmod`→ACL 那处修复在真机上确实生效 |
 
-**C3 余项已于 2026-10-06 关闭**，见下面「C3 执行结果（2026-10-06）」一节——
+**C3 余项已于 2026-10-06 关闭**，见下面「C3 执行结果（2026-10-06）一节——
 两项都做了**真实执行**，且第一项暴露出本文档原先记的**前提是错的**。
 
 #### C3 执行结果（2026-10-06）—— 余下两项（registry/profile、跨用户服务身份）
@@ -211,7 +211,7 @@ SSH 走 **2222** 端口
 
 **日期说明（2026-10-08 复核）**：派发发生在**本地 2026-09-24 23:06**，修复与收尾跨过本地午夜
 （最后一批文档改动在 09-25 00:50 本地），而 `CHANGELOG.md` 的 C5 条目按**成文时间**署 09-25。
-所以 A12/A13/A14 三条小节标题写「已修（2026-09-25）」、本小节与 C5 行写「2026-09-24」，
+所以 A12/A13/A14 三条小节标题写「已修（2026-09-25）、本小节与 C5 行写「2026-09-24」，
 指的是同一件事的两端，不是两个事件；依据是会话时间戳（派发 `2026-09-24T15:06Z`、
 成文 `2026-09-24T16:32Z`，本地 = UTC+8）。
 
@@ -402,6 +402,26 @@ jq 分支**，是本检查从来没有过的**执行证据**（`08` 仍只是间
      文件承载，不要放 argv。
   **修复后契约形状**：≤约 8.1K 单参数全链路逐字回环；8.1K–32.5K 任务会被
   cmd 截断（stdin/env 层不再失败）；>32.5K 显式 rc=2 + `reason=protocol_error`。
+
+- **2026-12-04 新增（0.1.61→0.1.66 那轮审查收口后仍开着的）**
+  1. **npm 渠道仍未打通，且不是代码问题**：`npm view agentq-skill version` 实测 **404**，
+     仓里没有 `NPM_TOKEN` secret，`npm.yml` 因此在「验证完包」处停下并报绿。
+     要真正发布，需要用户二选一：加 `NPM_TOKEN`，或在 npm 侧为该包配置
+     GitHub Actions 的 trusted publisher（本仓已有 `id-token: write`）。
+     README 的 npm 一节已按实测改成「已打包、未发布」，**在这条关闭前不要再写成可用渠道**。
+  2. **仓库体积 148MB，成本集中在 CHANGELOG**：`git rev-list --objects --all` 实测
+     可达 blob 约 381MB（打包后 138MB），其中**最大的单类 blob 就是 CHANGELOG.md 本身**
+     （每份快照 780KB 量级，逐提交累积）。这是「三层 changelog 约定 + 每次提交整文件重写」
+     的直接代价，clone 一个公开仓要 148MB。要治只有一条路：**把旧日志条目归档到
+     `docs/changelog/` 分片**，索引与最新若干条留在 CHANGELOG——那需要同时改 `smoke/31`
+     与 `release.yml` 的读法，属于设计决定，未拍板前不动。
+  3. **GitHub 侧的仓库设置我无权改**：`topics` 实测为 **0**，community profile **85%**
+     （缺 CODE_OF_CONDUCT；`.github/SECURITY.md` 在，但 GitHub 没把它识别进 profile）。
+     这几项要用户授权才能动（改仓库元数据/设置）。已经好的部分一并记录：
+     `secret_scanning`、`secret_scanning_push_protection`、dependabot security updates
+     均已启用，三个 workflow 的 `permissions` 都是最小权限，`uses:` 全部按 **SHA 固定**。
+     （本轮我一度把 SHA 固定的 action 报成「未固定」——那是**检测器写错**：匹配 `@v[0-9]`
+     却把注释里的 `# v5` 当成了版本位。又一次印证「验证动作本身也要被验证」。）
 
 ### 2026-11-20 第五轮终审（只读 agent + Orca Codex，审的是 v0.1.35）——修 13 处，外加 1 条本轮自查发现的假阳性
 
