@@ -1671,9 +1671,16 @@ fi
 # evidence (noted by a review 2026-12-04).  The floor is the count measured
 # today; ADDING cases must raise it, and REMOVING cases is a deliberate edit
 # that has to lower this line in the same diff.
-if [ "$cases" -lt 162 ]; then
+# The floor is the SMALLER branch, not the count on this machine.  A
+# case-sensitive filesystem runs fewer cases (the case-insensitive aliasing
+# controls do not exist there), and a first version of this floor used the
+# macOS number -- so the linux job failed with "only 157 case(s) ran, below the
+# 162" while nothing had regressed.  A floor that is not platform-neutral is a
+# test that fails for the wrong reason, which this project treats as worse than
+# no test at all.
+if [ "$cases" -lt 157 ]; then
     printf 'read-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 162 >&2
+        "$cases" 157 >&2
     exit 1
 fi
 printf 'read-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"
