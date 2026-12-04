@@ -420,6 +420,15 @@ diff -rq "$AGENTQ_REPO_ROOT/skill" "$SKILL_DIR"   # 必须无输出
   比退出码。注意**检测器本身也会骗人**——同一轮里我自己的探测脚本就因为把
   `env "VAR="` 与 `env VAR` 混用、以及忘了给 Windows 侧设 `AGENTQ_SSH`，
   两次报出假分歧。
+- **Windows PowerShell 5.1 没有 `$IsWindows`/`$IsMacOS`/`$IsLinux`。** 这三个是
+  PowerShell **Core** 的自动变量；在 5.1 里它们是 `$null`，取反即「真」。0.1.68
+  用 `if (!$IsWindows)` 圈住一段 Unix 专用代码，于是在 5.1 上执行了 .NET Framework
+  根本不存在的 `[System.IO.File]::SetUnixFileMode`——临时文件建不出来，客户端在
+  发出探测之前就挂，而本机（pwsh 7 on macOS）全绿。判平台要**问运行能力**，不要问
+  版本变量：反射找那个方法是否存在，再看 `[System.Environment]::OSVersion.Platform`。
+  另一条同族：反射 `Invoke` 的参数要传 `[object[]]`，`@(...)` 会被 PowerShell 包成
+  PSObject 而被拒绝。CI 的 5.1 作业是这条规则唯一的机器守卫，**改 `.ps1` 后别只看
+  本机的 pwsh**。
 - **服务端是同一契约的第三个实现。** 客户端本地校验与服务端校验是**两份**规则，
   凡是两侧都做的判定（`--tail` 的形状、保留前缀、request id 形状）要不一致，
   任何一处校验都可能只改了其中一边——绕过客户端直接 ssh 调服务端就能拿到不同答案。
