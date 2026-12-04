@@ -99,6 +99,23 @@ while IFS= read -r check <&3; do
         # check that reports the failure of something it tested.
         printf 'FAIL  %-28s exit=0 but printed a FAIL line: %s\n' "$name" "$(grep -E '^FAIL([ ]|$)' "$output" | head -1)"
         failures=$((failures + 1))
+    elif ! grep -q 'SKIPPED' "$output" &&
+         zero_cases=$(grep -oE '\bcases=([0-9]+)' "$output" | head -1 | grep -oE '[0-9]+$') &&
+         [ "${zero_cases:-1}" -eq 0 ]; then
+        # The `! grep SKIPPED` is ordering insurance, not decoration: this arm
+        # sits ABOVE the skip arm, and a check that declares itself SKIPPED must
+        # stay a skip even if it happens to print a zero counter somewhere.
+        # A check that reports a pass with `cases=0` ran no case at all: the
+        # loop body was skipped, the file list came back empty, or an early
+        # `continue` fired -- and every assertion inside it was therefore
+        # never evaluated.  Nothing else in this driver looks at the counters a
+        # check prints, so that shape read as `ok`.  Only `cases=` is policed:
+        # the other counters are verdicts (`violations=0`, `broken=0`,
+        # `residue=none`) which are SUPPOSED to be zero, and a check that
+        # prints no `cases=` at all is outside the rule rather than failing it.
+        printf 'FAIL  %-28s exit=0 but reported cases=0: the check ran nothing\n' "$name"
+        printf '      a check whose table shrank is a check that cannot fail; fix the table or the filter\n'
+        failures=$((failures + 1))
     elif grep -q 'SKIPPED' "$output"; then
         printf 'SKIP  %-28s %s\n' "$name" "$(grep SKIPPED "$output" | head -1)"
         skipped=$((skipped + 1))

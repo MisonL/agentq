@@ -68,59 +68,14 @@ jobs:
           fi
           echo "tag $GITHUB_REF_NAME is an annotated tag"
       - name: Compare the tag with every recorded version
+        # One implementation lives in scripts/release-gate.sh so npm.yml can run
+        # the SAME checks; this step used to be an inline copy, and an inline
+        # copy is what let the two workflows disagree about what "released
+        # correctly" means.
         run: |
           set -eu
-          tag_version=${GITHUB_REF_NAME#v}
-          failures=0
-          checked=0
-          unquote() { # strip one layer of surrounding single or double quotes
-            s=$1
-            s=${s#\'}; s=${s%\'}
-            s=${s#\"}; s=${s%\"}
-            printf '%s' "$s"
-          }
-          compare() { # $1=label, $2=file, $3=recorded
-            checked=$((checked + 1))
-            if [ -z "$3" ]; then
-              echo "no AgentQ version recorded in $2 -- refusing to pass" >&2
-              failures=$((failures + 1))
-            elif [ "$tag_version" != "$3" ]; then
-              echo "tag $GITHUB_REF_NAME does not match the version $2 records ($3)" >&2
-              failures=$((failures + 1))
-            fi
-            printf '%-22s %s\n' "$1" "${3:-<absent>}"
-          }
+          sh scripts/release-gate.sh "$GITHUB_REF_NAME"
 
-          v=$(grep -m1 '^agentq_version=' skill/assets/unix/install-agentq.sh || true)
-          compare 'POSIX installer' 'skill/assets/unix/install-agentq.sh' "$(unquote "${v#agentq_version=}")"
-
-          v=$(grep -m1 '^\$agentqVersion = ' skill/assets/windows-git-bash/install-agentq.ps1 || true)
-          compare 'Windows installer' 'skill/assets/windows-git-bash/install-agentq.ps1' "$(unquote "${v#* = }")"
-
-          v=$(grep -m1 '^agentq_version=' skill/assets/unix/agentq-server || true)
-          compare 'server' 'skill/assets/unix/agentq-server' "$(unquote "${v#agentq_version=}")"
-
-          v=$(grep -m1 '^agentq_version=' skill/assets/windows-git-bash/agentq || true)
-          compare 'server (canonical twin)' 'skill/assets/windows-git-bash/agentq' "$(unquote "${v#agentq_version=}")"
-
-          v=$(grep -m1 '^\*\*Version:\*\* ' README.md || true)
-          v=${v#\*\*Version:\*\* }
-          compare 'README' 'README.md' "${v%% *}"
-
-          v=$(awk 'NR == 1 { next } /^---$/ { exit } /^version: / { print; exit }' skill/SKILL.md || true)
-          compare 'Skill' 'skill/SKILL.md' "${v#version: }"
-
-          v=$(grep -m1 '^agentq_client_version=' skill/assets/client/unix/agentq || true)
-          compare 'POSIX client' 'skill/assets/client/unix/agentq' "$(unquote "${v#agentq_client_version=}")"
-
-          v=$(grep -m1 '^\$script:ClientVersion = ' skill/assets/client/windows/agentq.ps1 || true)
-          compare 'Windows client' 'skill/assets/client/windows/agentq.ps1' "$(unquote "${v#* = }")"
-
-          if [ "$failures" -ne 0 ]; then
-            echo "$failures of $checked recorded version(s) disagree with tag $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-          echo "tag $GITHUB_REF_NAME matches all $checked recorded versions"
       - name: Enforce the changelog and tag discipline at the tag
         # smoke/31 is the machine enforcement of the three-layer release
         # contract (index names a tag, every tag has one index line, index is

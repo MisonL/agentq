@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.67](https://github.com/MisonL/agentq/releases/tag/v0.1.67)**（2026-12-04）— 评审轮修复：锁初始化失败不再留下自己的空目录；`removing` 记录的归档失败改为 `6`（此前会退 `2 invalid AgentQ task id`）；`replay_requested_at` 补 `local`；`run-tests.sh` 增加 `cases=0` 判负；`smoke/18/26/27` 加用例下界、`smoke/34` 补引用式链接与扫描下界、`smoke/35` 补绝对期望（两端同时坏掉不再算通过）、`smoke/33` 的重置不再吞错。
 - **[v0.1.66](https://github.com/MisonL/agentq/releases/tag/v0.1.66)**（2026-12-04）— POSIX 客户端的临时文件改放**私有的 0700 目录**（此前直接在共享 `$TMPDIR`，缺 sticky 位时 askpass 程序可被换掉）；`smoke/01` 把资产列表当命令行参数的三处改为数组视图（路径含空格/通配符时曾扫错文件或直接失败）；三处 `[A-Za-z]` 匹配固定 `LC_ALL=C`。
 - **[v0.1.65](https://github.com/MisonL/agentq/releases/tag/v0.1.65)**（2026-12-03）— 收尾审查留下的三项：远端退出 `254` 不再被误当作传输故障重试（用标记文件跨子 shell 传递分类）；服务端 `request_metadata_has_case_alias` 补空数组守卫（bash 3.2 下会退 127）；`iconv`/`base64` 缺失改为受控消息而非原始 shell 报错。
 - **[v0.1.64](https://github.com/MisonL/agentq/releases/tag/v0.1.64)**（2026-12-03）— 修三处三方不一致：服务端逐次校验 `--label`（`--label agentq:x --label ok` 曾绕过保留前缀）；两个客户端不再为**显式空**的 `--request-id` 自动生成；PowerShell 拒绝非 ASCII 的命令/选项词（开尔文符号曾被折叠成 `k` 而执行）。
@@ -94,6 +95,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-04  **0.1.67 —— 全维度评审轮（4 路只读 subagent + 2 个 Codex worker）的修复**。服务端：① 锁目录初始化失败时不再留下刚建的空目录（否则下一轮 `mkdir` 因无关原因失败、那条命令还要多等一个陈旧锁宽限期），两个锁实现都改；② `removing` 记录的归档失败此前 `return 1`，与「已收敛」同码，调用方拿到空 stdout 后报 `2 invalid AgentQ task id`——磁盘故障被说成参数错误，现改为 `6`；③ `replay_requested_at` 补 `local`（动态作用域埋雷）。检查器：④ `run-tests.sh` 新增 `cases=0` 判负（检查跑空了也曾经算绿）；⑤ `smoke/18/26/27` 加用例下界；⑥ `smoke/34` 现在也解析引用式链接定义，并对扫描条数设下界（此前只有 1 条链接也过）；⑦ `smoke/35` 增加「有效 argv 必须到达 ssh、非法 argv 必须本地退 2」的绝对期望——纯差分下两个客户端同时坏掉会报「全部一致」；⑧ `smoke/33` 的三处重置不再 `|| true`。文档：CLAUDE.md 的 127 行、`sshp` 的 1 码、`smoke/18` 与 shellcheck 范围两处数字。发布链路（Codex worker 审计）：⑨ 门禁抽成 `scripts/release-gate.sh`，`release.yml` 与 `npm.yml` 现在跑**同一份**——此前 npm 由同一个 tag 独立触发、只核对 `package.json`，changelog 索引或客户端常量漂移时 release 红而 npm 照发；⑩ 每条版本常量改为「必须恰好一行」，此前 `grep -m1` 只证明第一条对；⑪ `agentq-skill` 递归扫描 destination，任何嵌套符号链接都拒绝写入（此前 `assets` 指向外部目录时会把包内容写到目标之外并退 0，`--check` 同树报 matches）；⑫ `verify-pack` 从只核对 server 扩到全部 7 处版本常量。
+  |  `smoke/35` 两端同时桩成 `exit 2` → 4 例报红（此前 113 例全绿）；`smoke/18` 下界抬到 40 → 报红；`agentq-skill` 在 `assets` 软链到外部目录时退 2 且外部文件逐字节未变（此前退 0 并覆写）、同树 `--check` 退 1（此前报 matches）；重复常量探针下 release 门禁报 `has 2 line(s) matching ... expected exactly 1`（此前 `grep -m1` 通过）
 
 2026-12-04  **0.1.66 —— 临时目录私有化与检查器的三处环境依赖**。① POSIX 客户端把 askpass 程序、ssh 日志、编码中间文件都写在 `${TMPDIR:-/tmp}` 本身；`/tmp` 是共享目录，只靠 sticky 位保护，缺 sticky 位时本地其他用户可在身份校验与 ssh 执行之间把 askpass 换掉。改为 `mktemp -d` 建私有 0700 目录，清理时用 `rmdir` 逐层收口（递归删除会掩盖泄漏，且是唯一可能带走整个目录的写法）。② `smoke/01` 有 4 处把换行分隔的资产列表当**命令行参数**传出去，路径含空格会拆错、含 `*?[` 会展开到别的文件并**静默漏检**；改为数组视图，格式扫描改为流式读取。③ `smoke/16`、`01`、`19` 的 `[A-Za-z]` 未固定 locale，UTF-8 下会被 glibc 放宽到带重音字母；三处加 `LC_ALL=C`。
   |  `smoke/01` 在「/tmp/aw space/agentq」下通过（旧版报 `awk: can't open file /private/tmp/aw`）；`smoke/12` 229 例、`smoke/16`、`smoke/19` 157 例通过

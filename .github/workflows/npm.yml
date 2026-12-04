@@ -114,6 +114,16 @@ jobs:
           fi
           echo "tag $GITHUB_REF_NAME is an annotated tag"
 
+      - name: Run the same gate release.yml runs
+        # npm and release are both triggered by the same tag but run
+        # independently, so a green npm workflow said nothing about the
+        # changelog index or the seven other version records -- measured by a
+        # review 2026-12-04.  This step calls the single shared gate rather than
+        # restating it, because two copies of a rule are two rules that drift.
+        run: |
+          set -eu
+          sh scripts/release-gate.sh "$GITHUB_REF_NAME"
+
       - name: Check the tag against package.json
         if: github.event_name == 'push'
         run: |

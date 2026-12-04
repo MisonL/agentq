@@ -275,15 +275,36 @@ rm -f "$dest/references/stale-note.md"
 
 expect_drift missing-file 'missing or different' \
     'rm -f "$dest/SKILL.md"'
-node "$copier" --dest "$dest" >/dev/null 2>&1 || true
+# The restore must succeed: `|| true` here meant a failed re-copy left the
+# destination corrupted, and the NEXT case then ran against a tree that had
+# nothing to do with what it set up -- passing for the wrong reason.  A restore
+# failure is this check's failure, not a detail to swallow.
+if ! node "$copier" --dest "$dest" >/dev/null 2>&1; then
+    printf 'skill-copier: could not restore the destination after the previous case; later cases would run on a corrupted tree\n' >&2
+    exit 1
+fi
 
 expect_drift tampered-bytes 'missing or different' \
     'printf "\n# tampered\n" >>"$dest/SKILL.md"'
-node "$copier" --dest "$dest" >/dev/null 2>&1 || true
+# The restore must succeed: `|| true` here meant a failed re-copy left the
+# destination corrupted, and the NEXT case then ran against a tree that had
+# nothing to do with what it set up -- passing for the wrong reason.  A restore
+# failure is this check's failure, not a detail to swallow.
+if ! node "$copier" --dest "$dest" >/dev/null 2>&1; then
+    printf 'skill-copier: could not restore the destination after the previous case; later cases would run on a corrupted tree\n' >&2
+    exit 1
+fi
 
 expect_drift no-execute-bit 'not executable' \
     'chmod 644 "$dest/assets/unix/agentq-server"'
-node "$copier" --dest "$dest" >/dev/null 2>&1 || true
+# The restore must succeed: `|| true` here meant a failed re-copy left the
+# destination corrupted, and the NEXT case then ran against a tree that had
+# nothing to do with what it set up -- passing for the wrong reason.  A restore
+# failure is this check's failure, not a detail to swallow.
+if ! node "$copier" --dest "$dest" >/dev/null 2>&1; then
+    printf 'skill-copier: could not restore the destination after the previous case; later cases would run on a corrupted tree\n' >&2
+    exit 1
+fi
 
 # --- 5. an unsafe destination is refused with the controlled 2 ------------
 cases=$((cases + 1))

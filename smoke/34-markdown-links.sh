@@ -79,9 +79,24 @@ def strip_code(text):
 for name in files:
     try:
         raw = open(os.path.join(root, name), encoding='utf-8').read()
-    except OSError:
-        continue
-    for m in re.finditer(r'\]\(([^)\s]+)[^)]*\)', strip_code(raw)):
+    except OSError as error:
+        # Not `continue`: a file this scan cannot read is not a file it checked.
+        sys.stderr.write('markdown-links: cannot read %s: %s\n' % (name, error))
+        sys.exit(1)
+    body = strip_code(raw)
+    # Reference-style definitions (`[label]: ../somewhere`) are links too, and
+    # the inline pattern below cannot see them -- so a document that switched to
+    # reference syntax would have had ALL of its links silently drop out of the
+    # scan while the pass stayed green (measured 2026-12-04 with one inline link
+    # plus one broken reference definition: links=1 broken=0).
+    for m in re.finditer(r'^\s{0,3}\[[^\]\n]+\]:\s*<?([^\s>]+)', body, re.MULTILINE):
+        target = m.group(1)
+        if target.startswith(('http://', 'https://', 'mailto:', '#', '<')):
+            continue
+        target = target.split('#')[0]
+        if target:
+            print('%s\t%s' % (name, target))
+    for m in re.finditer(r'\]\(([^)\s]+)[^)]*\)', body):
         target = m.group(1)
         if target.startswith(('http://', 'https://', 'mailto:', '#', '<')):
             continue
@@ -170,8 +185,15 @@ done <<EOF
 $(cd "$root" && link_scan "$root")
 EOF
 
-if [ "$scanned" -eq 0 ]; then
-    printf '%s\n' 'markdown-links: the scan found no relative links at all; refusing to call that a pass' >&2
+# A threshold, not just non-zero: the extractor itself can shrink (a regex
+# change, a document switching to reference syntax) and a one-link scan still
+# clears `-eq 0`.  Measured 2026-12-04: with a single inline link present the
+# check printed links=1 broken=0 and exited 0.  The floor is deliberately below
+# today's count (45) rather than equal to it, so ordinary document edits do not
+# turn this into a number to maintain -- but losing most of the corpus does.
+if [ "$scanned" -lt 30 ]; then
+    printf 'markdown-links: only %s relative link(s) found; the extractor shrank, refusing to report a pass\n' \
+        "$scanned" >&2
     exit 1
 fi
 

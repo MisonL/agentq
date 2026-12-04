@@ -1665,4 +1665,15 @@ if [ "$failures" -ne 0 ]; then
     printf 'read-paths checks FAILED: cases=%s failures=%s\n' "$cases" "$failures" >&2
     exit 1
 fi
+# The counter above was printed and never compared, so deleting a whole block
+# of cases (or letting a filter shrink its input) still exited 0 while the
+# coverage table in docs/verification-status.md quoted the old number as
+# evidence (noted by a review 2026-12-04).  The floor is the count measured
+# today; ADDING cases must raise it, and REMOVING cases is a deliberate edit
+# that has to lower this line in the same diff.
+if [ "$cases" -lt 162 ]; then
+    printf 'read-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
+        "$cases" 162 >&2
+    exit 1
+fi
 printf 'read-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"

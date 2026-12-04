@@ -148,9 +148,9 @@ doctor
 | `4` | `ambiguous` 或 `removing` / `cancellation_pending`——服务端无法安全判断，**必须停止**，不得自动重试 |
 | `5` | 已移除（`wait`/`lookup` 的 `state: "removed"`；tombstone 保留期内可重复读到，不是一次性） |
 | `6` | 无法给出可信答案（`state: "unavailable"`）：`wait` 是终态不可确认（含**客户端预算耗尽**）；`logs` 是任务身份歧义或**任务已终态但日志文件不可用**；`status --task` 是任务身份歧义；`lookup`/`remove` 是**记录的实例绑定与当前可见任务不一致**（0.1.61 起；此前这两个命令误报 `2/protocol_error`）（0.1.24 起三者对同一状态给同一答案） |
-| `42-45` | Windows launcher（`agentq.ps1`；`sshp` 不产生这一组——它只有 2/127/130/255 与探针状态透传） |
+| `42-45` | Windows launcher（`agentq.ps1`；`sshp` 不产生这一组——它只有 1/2/127/130/255 与探针状态透传，`1` 是用户拒绝安装缺失依赖时的本地码） |
 | `255` | ssh 传输故障——**唯一可重试**的一类（两份客户端都只对它重试） |
-| `127` | 客户端本机缺辅助命令（实测形态：Windows 编码路径缺 `iconv`/`base64`） |
+| `127` | `sshp` 在**目标机**上缺一个多路复用器（`tmux`/`screen`/`zellij`，有其一即可）。**`agentq` 客户端缺 `iconv`/`base64` 时退的是 `2`**：编码助手 `return 127`，但四个调用点全部翻译成受控的 `2`（`client/unix/agentq` 的 `encode_windows_powershell` 及其调用方，Comment 明写 this client has no 127 producer），Windows 客户端根本不依赖这两个命令 |
 | `130` | 被 `HUP`/`INT`/`TERM` 终止，已清理临时文件；任务可能仍在跑 |
 | `124` | 平台探测超时（客户端） |
 

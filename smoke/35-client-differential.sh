@@ -96,7 +96,8 @@ run_case() {
     # code, opposite behaviour, and "who validated it" is exactly the contract
     # CLAUDE.md states.  So also compare whether ssh was even called.
     local posix_marker="$work/called-posix" ps_marker="$work/called-ps"
-    local posix_status=0 ps_status=0
+    posix_status=0
+    ps_status=0
     rm -f "$posix_marker" "$ps_marker"
     # HOME and USERPROFILE both point at an empty directory, and the config
     # variables are unset, so neither client can read the OPERATOR's real
@@ -125,7 +126,11 @@ run_case() {
         AGENTQ_REMOTE_PLATFORM=unix "$pwsh_binary" -NoProfile -NonInteractive -File "$ps_client" "$@" \
         >/dev/null 2>&1 || ps_status=$?
 
-    local posix_forwarded=0 ps_forwarded=0
+    # Deliberately NOT local: run_case_forward/run_case_reject below assert on
+    # these after run_case returns, and a differential alone cannot tell "both
+    # twins agreed" from "both twins are broken the same way".
+    posix_forwarded=0
+    ps_forwarded=0
     [ -e "$posix_marker" ] && posix_forwarded=1
     [ -e "$ps_marker" ] && ps_forwarded=1
 
@@ -140,6 +145,45 @@ run_case() {
         failures=$((failures + 1))
     fi
 }
+
+# --- absolute expectations, not just agreement (2026-12-04) -----------------
+# This table compared the two clients and nothing else, so a mutation that
+# replaced BOTH with `exit 2` still reported 113 agreeing cases: agreement is a
+# property of the pair, not of the contract.  Measured by a review: two stub
+# clients printing nothing and exiting 2 left the check green.  These two
+# wrappers pin the direction that agreement cannot: a VALID argv must reach ssh
+# on both sides, and an INVALID one must be refused locally by both.
+run_case_forward() { # label [env...] -- argv that both clients must accept
+    run_case "$@"
+    if [ "$posix_forwarded" -eq 0 ] || [ "$ps_forwarded" -eq 0 ]; then
+        printf 'client-differential %s: a VALID argv never reached ssh (POSIX=%s PowerShell=%s)\n' \
+            "$1" "$posix_forwarded" "$ps_forwarded" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+run_case_reject() { # label [env...] -- argv both clients must refuse locally
+    run_case "$@"
+    if [ "$posix_forwarded" -ne 0 ] || [ "$ps_forwarded" -ne 0 ]; then
+        printf 'client-differential %s: an INVALID argv was forwarded to ssh (POSIX=%s PowerShell=%s)\n' \
+            "$1" "$posix_forwarded" "$ps_forwarded" >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$posix_status" -ne 2 ] || [ "$ps_status" -ne 2 ]; then
+        printf 'client-differential %s: an INVALID argv must exit 2 on both clients (POSIX=%s PowerShell=%s)\n' \
+            "$1" "$posix_status" "$ps_status" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+# Positive controls: one per shape the table exercises, so the wrappers above
+# are themselves exercised rather than dead code.
+run_case_forward "valid status" -- status
+run_case_forward "valid lookup" -- lookup aq0123456789abcd
+run_case_forward "valid logs" -- logs 1
+run_case_forward "valid submit" -- submit --workdir /tmp --label ok --request-id aq0123456789abcd -- true
+run_case_reject "invalid tail" -- logs 1 --tail abc
+run_case_reject "invalid command" -- nosuchcommand
 
 # --- numeric environment variables: bounds, leading zeros, signs, junk -------
 # Every one of these is validated LOCALLY by both clients, so the stub never

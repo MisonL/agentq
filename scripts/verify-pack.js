@@ -197,6 +197,49 @@ function main() {
   const serverVersion = /^agentq_version='([^']+)'$/m.exec(
     fs.readFileSync(path.join(packageRoot, 'skill/assets/unix/agentq-server'), 'utf8')
   );
+  // One record was not enough.  The deployed unit carries SEVEN version
+  // constants (server, twin, two installers, two clients, SKILL.md), and this
+  // verifier read exactly one of them, so a tarball whose client or installer
+  // had drifted still passed `npm run verify:pack` -- measured by a review
+  // 2026-12-04.  The whole set is checked here now, against package.json.
+  const versionRecords = [
+    ['skill/SKILL.md', /^version: (\S+)$/m],
+    ['skill/assets/unix/install-agentq.sh', /^agentq_version='([^']+)'$/m],
+    ['skill/assets/windows-git-bash/install-agentq.ps1', /^\$agentqVersion = "([^"]+)"$/m],
+    ['skill/assets/windows-git-bash/agentq', /^agentq_version='([^']+)'$/m],
+    ['skill/assets/client/unix/agentq', /^agentq_client_version='([^']+)'$/m],
+    ['skill/assets/client/windows/agentq.ps1', /^\$script:ClientVersion = "([^"]+)"$/m],
+  ];
+  for (const [relative, pattern] of versionRecords) {
+    const absolute = path.join(packageRoot, relative);
+    let text;
+    try {
+      text = fs.readFileSync(absolute, 'utf8');
+    } catch (error) {
+      process.stderr.write(PROGRAM + ': the tarball is missing ' + relative + '; the deployed unit is incomplete\n');
+      failures += 1;
+      continue;
+    }
+    const match = pattern.exec(text);
+    if (!match) {
+      process.stderr.write(PROGRAM + ': ' + relative + ' carries no version record; a deployment would have no version to compare\n');
+      failures += 1;
+      continue;
+    }
+    const occurrences = text.match(new RegExp(pattern.source, 'gm')) || [];
+    if (occurrences.length !== 1) {
+      process.stderr.write(PROGRAM + ': ' + relative + ' declares its version ' + occurrences.length + ' time(s); a duplicated constant hides a second value\n');
+      failures += 1;
+      continue;
+    }
+    if (match[1] !== manifestRaw.version) {
+      process.stderr.write(
+        PROGRAM + ': ' + relative + ' records version ' + JSON.stringify(match[1]) +
+        ' but package.json says ' + JSON.stringify(manifestRaw.version) + '\n'
+      );
+      failures += 1;
+    }
+  }
   if (!serverVersion) {
     process.stderr.write(PROGRAM + ': the tarball\'s agentq-server has no agentq_version line; the manifest version cannot be cross-checked\n');
     failures += 1;

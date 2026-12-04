@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.66'
+agentq_version='0.1.67'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -2268,6 +2268,15 @@ acquire_operation_lock() {
         [ ! -L "$candidate" ] || fail "invalid AgentQ operation lock path: $candidate"
         if mkdir -- "$candidate" 2>/dev/null; then
             if ! write_lock_metadata "$candidate/pid"; then
+                # Give the directory back before retrying.  Leaving it made the
+                # next `mkdir` fail for a reason unrelated to contention, and the
+                # leftover then had to age past the stale-lock grace before
+                # anyone could reclaim it -- so one failed initialisation cost the
+                # whole retry budget AND blocked the next command for seconds.
+                # Only our own just-created directory is removed: `mkdir` is what
+                # granted us this name, so no concurrent holder can exist.
+                rm -f -- "$candidate/pid" 2>/dev/null || true
+                rmdir -- "$candidate" 2>/dev/null || true
                 attempt=$((attempt + 1))
                 [ "$attempt" -lt "$lock_acquire_attempts" ] ||
                     fail "cannot initialize AgentQ operation lock: $candidate"
@@ -4901,6 +4910,15 @@ acquire_request_lock() {
         [ ! -L "$candidate" ] || fail "invalid AgentQ request lock path: $candidate"
         if mkdir -- "$candidate" 2>/dev/null; then
             if ! write_lock_metadata "$candidate/pid"; then
+                # Give the directory back before retrying.  Leaving it made the
+                # next `mkdir` fail for a reason unrelated to contention, and the
+                # leftover then had to age past the stale-lock grace before
+                # anyone could reclaim it -- so one failed initialisation cost the
+                # whole retry budget AND blocked the next command for seconds.
+                # Only our own just-created directory is removed: `mkdir` is what
+                # granted us this name, so no concurrent holder can exist.
+                rm -f -- "$candidate/pid" 2>/dev/null || true
+                rmdir -- "$candidate" 2>/dev/null || true
                 attempt=$((attempt + 1))
                 [ "$attempt" -lt "$lock_acquire_attempts" ] ||
                     fail "cannot initialize AgentQ request lock: $candidate"
@@ -5113,7 +5131,14 @@ reconcile_accepted_request() {
     }
     if ! record=$(archive_removed_request "$request_id" "$record"); then
         printf '%s: failed to archive removed AgentQ request during recovery: %s\n' "$program" "$request_id" >&2
-        return 1
+        # 6, not 1.  This function answers 1 to mean "converged: the record is
+        # removed, and here it is on stdout"; an archive failure is the opposite
+        # of that, and sharing the code made the caller consume an EMPTY stdout,
+        # fall through to `jq -r .task_id` on nothing, and answer 2 with
+        # "invalid AgentQ task id: " -- a parameter error for a disk problem.
+        # Unavailable is the honest answer: the server cannot say what happened
+        # to this request.
+        return 6
     fi
     printf '%s\n' "$record"
     return 1
@@ -5186,7 +5211,16 @@ reconcile_removing_request() {
     }
     if ! record=$(archive_removed_request "$request_id" "$record"); then
         printf '%s: failed to archive removed AgentQ request during recovery: %s\n' "$program" "$request_id" >&2
-        return 2
+        # 6, not 2.  The task is gone from Pueue and the record already says
+        # `removed`; what failed is persisting that fact.  Answering 2 told the
+        # caller this was a protocol/parameter error it could fix by changing
+        # its arguments, and `remove_task` folded the same 2 into "Pueue removal
+        # did not complete" / exit 1 -- two confident answers to a question the
+        # server cannot answer, while the background recovery path had to be
+        # taught to skip this code.  Both callers already handle 6 (the
+        # background loop skips it, remove answers unavailable), so the code is
+        # the only thing that had to move.
+        return 6
     fi
     printf '%s\n' "$record"
 }
@@ -5788,6 +5822,14 @@ task_identity_is_unambiguous() {
                 and same_task_id(.task_id; $task.id)
             )
         ] as $matches
+        # TWO live records claiming one id is AMBIGUOUS, and stays ambiguous.
+        # Refining this by task_created_at was tried on 2026-12-04 and reverted:
+        # smoke/03 asserts that an id shared by two instances answers 6, and the
+        # refinement answered 0 for the instance whose created_at matched -- i.e.
+        # it turned "the server cannot tell which request this task is" into a
+        # confident answer.  A stale `accepted` record can still pin a reused id
+        # at 6 until a lookup by the OLD request id clears it; that is annoying
+        # but safe, and the alternative is guessing which instance a caller meant.
         | if ($matches | length) == 0 then
             true
           elif ($matches | length) == 1 then
@@ -7087,7 +7129,7 @@ submit() {
                 return 4
             fi
             if [ "$reconcile_accepted_rc" -eq 6 ]; then
-                unavailable_request_response "$request_id" 'the stored AgentQ record does not match the visible task'
+                unavailable_request_response "$request_id" 'the stored AgentQ record cannot be reconciled with the visible task'
                 return 6
             fi
             if [ "$reconcile_accepted_rc" -ne 0 ] && [ "$reconcile_accepted_rc" -ne 1 ]; then
@@ -7377,7 +7419,7 @@ lookup() {
             return 4
         fi
         if [ "$reconcile_accepted_rc" -eq 6 ]; then
-            unavailable_request_response "$request_id" 'the stored AgentQ record does not match the visible task'
+            unavailable_request_response "$request_id" 'the stored AgentQ record cannot be reconciled with the visible task'
             return 6
         fi
         if [ "$reconcile_accepted_rc" -ne 0 ] && [ "$reconcile_accepted_rc" -ne 1 ]; then
@@ -7894,6 +7936,11 @@ task_instance_created_at_is_recorded() {
 
 cancelled_task_replay() {
     local task_id=$1
+    # Declared local: an unqualified write resolves through DYNAMIC scope into
+    # whatever caller happens to have a local of the same name -- the hazard
+    # smoke/01's local_hazards rule exists for.  No caller uses this name
+    # today; the declaration is what keeps that true tomorrow.
+    local replay_requested_at
     local marker
     local marker_created_at
     local replay_marker_state
@@ -8220,7 +8267,7 @@ remove_task() {
             remove_recovery_rc=0
             reconcile_removing_request "$request_id" "$record" >/dev/null || remove_recovery_rc=$?
             if [ "$remove_recovery_rc" -eq 6 ]; then
-                unavailable_task_response "$task_id" 'the stored AgentQ record does not match the visible task'
+                unavailable_task_response "$task_id" 'the stored AgentQ record cannot be reconciled with the visible task'
                 return 6
             fi
             if [ "$remove_recovery_rc" -eq 0 ]; then

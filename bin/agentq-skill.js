@@ -146,6 +146,45 @@ function assertSafeDestination(destination) {
   if (!stat.isDirectory()) fail('destination exists and is not a directory: ' + resolved);
 }
 
+// A destination is safe only if NOTHING under it is a symlink.  The leaf check
+// above was the whole guard until now, and it is not enough: `dest/assets` can
+// be a symlink to a directory outside the destination, and every file copied
+// into `dest/assets/unix/...` then lands wherever that link points.  Measured
+// by a review (2026-12-04) on a destination whose `assets` was a link to an
+// external tree: the copier overwrote the external `agentq` client, exited 0,
+// and left the link in place; `--check` on the same tree reported "matches".
+// Writing outside the path the caller named is the failure this refuses.
+function assertNoNestedLinks(destination) {
+  const resolved = path.resolve(destination);
+  let stat;
+  try {
+    stat = fs.lstatSync(resolved);
+  } catch (error) {
+    if (error.code === 'ENOENT') return []; // created by this command
+    fail('cannot inspect ' + resolved + ': ' + error.message);
+  }
+  if (!stat.isDirectory()) return [];
+  const offenders = [];
+  const walk = (directory) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      fail('cannot read ' + directory + ': ' + error.message);
+    }
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        offenders.push(full);
+        continue;
+      }
+      if (entry.isDirectory()) walk(full);
+    }
+  };
+  walk(resolved);
+  return offenders;
+}
+
 function main(argv) {
   let destination = defaultDestination();
   let destinationGiven = false;
@@ -190,6 +229,8 @@ function main(argv) {
 
   const packageRoot = path.resolve(__dirname, '..');
   const files = listSkillFiles(packageRoot);
+  // Both modes must see this, but `list` does not touch the destination.
+
 
   if (list) {
     for (const file of files) process.stdout.write(file + '\n');
@@ -197,9 +238,17 @@ function main(argv) {
   }
 
   assertSafeDestination(destination);
+  const nestedLinks = assertNoNestedLinks(destination);
 
   if (check) {
     let drifted = 0;
+    // A link anywhere under the destination means `--check` cannot speak for
+    // those bytes: the walk below reads through it, so a tree of links to the
+    // package itself reads as "matches" while a copy would write outside.
+    for (const link of nestedLinks) {
+      drifted += 1;
+      process.stderr.write(PROGRAM + ': symbolic link inside the destination: ' + link + '\n');
+    }
     for (const file of files) {
       const target = destinationPath(destination, file);
       let same = false;
@@ -274,6 +323,19 @@ function main(argv) {
       return 0;
     }
     return 1;
+  }
+
+  // Refuse BEFORE the first byte is written.  The per-file lstat below catches
+  // a link that occupies a packaged path; a link on a DIRECTORY (`assets ->
+  // /elsewhere`) is not one of those paths, so every file written underneath it
+  // would land outside the destination while every per-file check said the path
+  // was clean.  Measured by a review (2026-12-04): an external `agentq` client
+  // was overwritten and the command exited 0.
+  if (nestedLinks.length > 0) {
+    fail(
+      'destination contains symbolic links, refusing to write through them: ' +
+        nestedLinks.join(', ')
+    );
   }
 
   // SAFETY GATE.  Pruning deletes regular files in the destination tree, so a
