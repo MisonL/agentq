@@ -159,14 +159,18 @@ first_match() {
     local rule=$1 line=$2 got
     case "$rule" in
     R1)
-        got=$(grep -oE "$RE_R1" <<< "$line" | grep -vE "$RE_R1_ALLOW" | head -1 || true)
+        # LC_ALL=C on every matcher: `[A-Za-z]` is locale-dependent, and under
+        # a UTF-8 locale glibc widens it to accented letters, so the same line
+        # could match here and not in another environment (measured 2026-11-19
+        # on grep -E '^[A-Za-z]+$' accepting "cafe" with an acute accent).
+        got=$(LC_ALL=C grep -oE "$RE_R1" <<< "$line" | LC_ALL=C grep -vE "$RE_R1_ALLOW" | head -1 || true)
         ;;
-    R2) got=$(grep -oE "$RE_R2" <<< "$line" | head -1 || true) ;;
-    R3) got=$(grep -oE "$RE_R3" <<< "$line" | head -1 || true) ;;
-    R4) got=$(grep -oE "$RE_R4" <<< "$line" | head -1 || true) ;;
-    R5) got=$(grep -oE "$RE_R5" <<< "$line" | head -1 || true) ;;
-    R6) got=$(grep -oE "$RE_R6" <<< "$line" | head -1 || true) ;;
-    R7) got=$(grep -oE "$RE_R7" <<< "$line" | head -1 || true) ;;
+    R2) got=$(LC_ALL=C grep -oE "$RE_R2" <<< "$line" | head -1 || true) ;;
+    R3) got=$(LC_ALL=C grep -oE "$RE_R3" <<< "$line" | head -1 || true) ;;
+    R4) got=$(LC_ALL=C grep -oE "$RE_R4" <<< "$line" | head -1 || true) ;;
+    R5) got=$(LC_ALL=C grep -oE "$RE_R5" <<< "$line" | head -1 || true) ;;
+    R6) got=$(LC_ALL=C grep -oE "$RE_R6" <<< "$line" | head -1 || true) ;;
+    R7) got=$(LC_ALL=C grep -oE "$RE_R7" <<< "$line" | head -1 || true) ;;
     esac
     printf '%s' "$got"
 }

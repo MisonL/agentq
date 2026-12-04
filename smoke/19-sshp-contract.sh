@@ -1227,7 +1227,7 @@ POWERSHELL
     # not output.  CRLF is normalised because [Console]::Error.WriteLine on a
     # Windows target writes it and the twin's own marker matcher strips it.
     flatten_pwsh_stream() {
-        sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$1" | tr -d '\r' | tr '\n' '|' | sed 's/^ *//; s/ *$//'
+        LC_ALL=C sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$1" | tr -d '\r' | tr '\n' '|' | sed 's/^ *//; s/ *$//'
     }
 
     # Rows: <label>|<zellij>|<kind>|<path>|<expected status>|<stderr must contain>|

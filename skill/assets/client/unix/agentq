@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.65'
+agentq_client_version='0.1.66'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -895,10 +895,28 @@ resolve_agentq_temp_directory() {
     if [ -n "$agentq_temp_directory" ]; then
         return 0
     fi
-    agentq_temp_directory=$(unset CDPATH; cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || {
+    # A PRIVATE directory under $TMPDIR, not $TMPDIR itself.  The askpass
+    # program this client writes is EXECUTED by ssh, and $TMPDIR is /tmp on
+    # Linux -- world-writable, shared, and only protected by the sticky bit.
+    # Where that bit is missing (a hand-made TMPDIR, a container mount, a
+    # vendor /tmp), another local user could rename the temporary between the
+    # identity check and ssh's exec and have ssh run their program as us.  A
+    # 0700 directory removes the class: mktemp -d is O_EXCL, only we can write
+    # in it, and nothing there is reachable by name from outside.
+    agentq_temp_directory=$(mktemp -d "${TMPDIR:-/tmp}/agentq-client.XXXXXX") || {
+        agentq_temp_directory=''
+        printf '%s: cannot create a private temporary directory under %s\n' \
+            "$program" "${TMPDIR:-/tmp}" >&2
+        return 2
+    }
+    agentq_temp_directory=$(unset CDPATH; cd -- "$agentq_temp_directory" 2>/dev/null && pwd -P) || {
         printf '%s: cannot resolve the temporary directory\n' "$program" >&2
         return 2
     }
+    if ! chmod 700 "$agentq_temp_directory" 2>/dev/null; then
+        printf '%s: cannot restrict the temporary directory to its owner: %s\n' \
+            "$program" "$agentq_temp_directory" >&2
+    fi
 }
 
 windows_argument_file_is_safe() {
@@ -1725,6 +1743,23 @@ cleanup_client_runtime() {
             cleanup_client_runtime_windows_encoding_output_status=$?
             if [ "$cleanup_client_runtime_status" -eq 0 ]; then
                 cleanup_client_runtime_status=$cleanup_client_runtime_windows_encoding_output_status
+            fi
+        fi
+    fi
+    # The private temporary directory LAST, and with `rmdir`: every file in it
+    # has just been removed individually with its identity checked, so this
+    # only succeeds when nothing leaked.  A recursive delete would hide exactly
+    # the leak this function exists to report, and it would be the one place
+    # where a moved or symlinked path could take the whole directory with it.
+    if [ -n "$agentq_temp_directory" ] && [ -d "$agentq_temp_directory" ]; then
+        if rmdir -- "$agentq_temp_directory" 2>/dev/null; then
+            agentq_temp_directory=''
+        else
+            cleanup_client_runtime_temp_dir_status=$?
+            printf '%s: the private temporary directory still holds files: %s\n' \
+                "$program" "$agentq_temp_directory" >&2
+            if [ "$cleanup_client_runtime_status" -eq 0 ]; then
+                cleanup_client_runtime_status=$cleanup_client_runtime_temp_dir_status
             fi
         fi
     fi

@@ -102,6 +102,21 @@ shell_assets=$(
     esac
 ' _ {} \; | sort
 )
+# `shell_assets` is a NEWLINE-SEPARATED string, which is safe inside the ~15
+# heredocs that feed it to `while read` (a heredoc body is never word-split or
+# globbed) but NOT where it is passed as a command argument: there the shell
+# splits on every blank and, worse, expands `*?[` in the path, so a checkout
+# under a directory with a glob character could scan the wrong files and report
+# a pass.  This array is the argument-safe view; the string stays for the
+# heredoc sites, which cannot take an array.
+shell_asset_files=()
+while IFS= read -r shell_asset_line; do
+    [ -n "$shell_asset_line" ] || continue
+    shell_asset_files+=("$shell_asset_line")
+done <<SHELL_ASSET_FILES
+$shell_assets
+SHELL_ASSET_FILES
+
 # The gate belongs HERE, not on any one consumer: an empty list makes every
 # rule that scans it pass vacuously, and measuring it per-rule is how one of
 # them (the redirect lock) ended up with no check at all.  The pipe lock's own
@@ -3145,7 +3160,7 @@ repo_pipe_scan() {
 repo_pipe_re='(^|[^|])[|][^|;&]*grep[^|;&]*(-[a-zA-Z]*[qm]|[[:space:]]--(quiet|max-count|silent))'
 while IFS= read -r repo_script; do
     repo_script_count=$((repo_script_count + 1))
-    repo_hits=$(repo_pipe_scan "$repo_script" 2>/dev/null | grep -E "$repo_pipe_re" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+    repo_hits=$(repo_pipe_scan "$repo_script" 2>/dev/null | LC_ALL=C grep -E "$repo_pipe_re" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
     if [ -n "$repo_hits" ]; then
         while IFS= read -r repo_hit; do
             printf 'repo script FAILED (a pipeline into a quiet grep reads a FOUND match as absent under pipefail): %s: %s\n' \
@@ -4241,7 +4256,7 @@ armed {
 AWK
 )
 negation_capture_hits=$(
-    awk "$negation_capture_prog" $(printf '%s\n' "$shell_assets") 2>/dev/null || true
+    awk "$negation_capture_prog" "${shell_asset_files[@]}" 2>/dev/null || true
 )
 negation_capture_count=0
 if [ -n "$negation_capture_hits" ]; then
@@ -4383,7 +4398,7 @@ infn && $0 == stacklead[depth] "}" {
 END { printf "__SITES__%d\n" , sites }
 AWK
 )
-executable_shape_report=$(awk "$executable_shape_prog" $shell_assets)
+executable_shape_report=$(awk "$executable_shape_prog" "${shell_asset_files[@]}")
 executable_shape_sites=$(printf '%s\n' "$executable_shape_report" | sed -n 's/^__SITES__//p')
 executable_shape_hits=$(printf '%s\n' "$executable_shape_report" | grep -v '^__SITES__' || true)
 executable_shape_count=0
@@ -4560,7 +4575,7 @@ FNR == 1 { flush(); split("", guarded); split("", invoked); split("", probed); e
 }
 END { flush(); printf "__SITES__%d\n", sites }
 AWK
-launch_probe_report=$(awk "$launch_probe_prog" $shell_assets)
+launch_probe_report=$(awk "$launch_probe_prog" "${shell_asset_files[@]}")
 # Summed rather than read off one line: the program is invoked once over every
 # asset and reports one total, but a future edit that runs it per file would
 # print one `__SITES__n` per file, and `sed -n 's/^__SITES__//p'` would then
@@ -5090,19 +5105,25 @@ fi
 # deliberate `;;` at column 4 from a mistake.  These three rules are the part
 # of "formatting" that is objectively wrong rather than stylistically
 # different, and they leave every other byte alone.
-format_targets=$(printf '%s\n' $shell_assets
+# Streamed rather than collected into a variable and re-split: `for f in $var`
+# splits on blanks and globs the result, so a checkout path with a space would
+# silently skip every file under it and a path with `*` would scan something
+# else.  The extra files below are appended in the same stream.
+format_scan_targets() {
+    printf '%s\n' "${shell_asset_files[@]}"
     find "$root/smoke" -type f -name '*.sh' | sort
     printf '%s\n' "$root/run-tests.sh" "$root/sandbox.sh"
     # The JavaScript this repository now carries (`bin/` = the npm copier,
     # `scripts/` = the release-time pack verifier).  They are authored here like
     # everything else, so the same three shapes apply; without this they would be
     # the only hand-written source files nothing checks for invisible bytes.
-    find "$root/bin" "$root/scripts" -type f -name '*.js' 2>/dev/null | sort)
+    find "$root/bin" "$root/scripts" -type f -name '*.js' 2>/dev/null | sort
+}
 format_scanned=0
 format_trailing=0
 format_tabs=0
 format_final=0
-for format_file in $format_targets; do
+while IFS= read -r format_file; do
     [ -f "$format_file" ] || continue
     format_scanned=$((format_scanned + 1))
     format_report=$(grep -n '[[:blank:]]$' "$format_file" 2>/dev/null || true)
@@ -5132,7 +5153,7 @@ FORMAT_EOF
             "${format_file#"$root"/}" >&2
         format_final=$((format_final + 1))
     fi
-done
+done < <(format_scan_targets)
 format_hits=$((format_trailing + format_tabs + format_final))
 [ "$format_hits" -eq 0 ] || failures=$((failures + 1))
 # Blind-enumerator guard.  Measured today: 40 files.  A rule that scanned

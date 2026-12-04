@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.66](https://github.com/MisonL/agentq/releases/tag/v0.1.66)**（2026-12-04）— POSIX 客户端的临时文件改放**私有的 0700 目录**（此前直接在共享 `$TMPDIR`，缺 sticky 位时 askpass 程序可被换掉）；`smoke/01` 把资产列表当命令行参数的三处改为数组视图（路径含空格/通配符时曾扫错文件或直接失败）；三处 `[A-Za-z]` 匹配固定 `LC_ALL=C`。
 - **[v0.1.65](https://github.com/MisonL/agentq/releases/tag/v0.1.65)**（2026-12-03）— 收尾审查留下的三项：远端退出 `254` 不再被误当作传输故障重试（用标记文件跨子 shell 传递分类）；服务端 `request_metadata_has_case_alias` 补空数组守卫（bash 3.2 下会退 127）；`iconv`/`base64` 缺失改为受控消息而非原始 shell 报错。
 - **[v0.1.64](https://github.com/MisonL/agentq/releases/tag/v0.1.64)**（2026-12-03）— 修三处三方不一致：服务端逐次校验 `--label`（`--label agentq:x --label ok` 曾绕过保留前缀）；两个客户端不再为**显式空**的 `--request-id` 自动生成；PowerShell 拒绝非 ASCII 的命令/选项词（开尔文符号曾被折叠成 `k` 而执行）。
 - **[v0.1.63](https://github.com/MisonL/agentq/releases/tag/v0.1.63)**（2026-12-03）— **修 0.1.61 引入的回归**：`mark_request_removed` 的恢复分支里 `exit $?` 写成了独立语句，导致该分支无条件以 **0 + 空 stdout** 退出；同时 `removing` 记录的绑定不可信不再折成 `2`，背景收敛改为跳过。
@@ -93,6 +94,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-04  **0.1.66 —— 临时目录私有化与检查器的三处环境依赖**。① POSIX 客户端把 askpass 程序、ssh 日志、编码中间文件都写在 `${TMPDIR:-/tmp}` 本身；`/tmp` 是共享目录，只靠 sticky 位保护，缺 sticky 位时本地其他用户可在身份校验与 ssh 执行之间把 askpass 换掉。改为 `mktemp -d` 建私有 0700 目录，清理时用 `rmdir` 逐层收口（递归删除会掩盖泄漏，且是唯一可能带走整个目录的写法）。② `smoke/01` 有 4 处把换行分隔的资产列表当**命令行参数**传出去，路径含空格会拆错、含 `*?[` 会展开到别的文件并**静默漏检**；改为数组视图，格式扫描改为流式读取。③ `smoke/16`、`01`、`19` 的 `[A-Za-z]` 未固定 locale，UTF-8 下会被 glibc 放宽到带重音字母；三处加 `LC_ALL=C`。
+  |  `smoke/01` 在「/tmp/aw space/agentq」下通过（旧版报 `awk: can't open file /private/tmp/aw`）；`smoke/12` 229 例、`smoke/16`、`smoke/19` 157 例通过
 
 2026-12-03  **0.1.65 —— 审查遗留项收尾**。① 重试循环曾把 `254` 当作自己的「传输丢失」哨兵，于是**远端命令自己退 254** 也被重试、最终报成 `255`，而 Windows 孪生原样透传 254——同一输入两个答案，且非 255 被重试。分类改由**父进程创建的标记文件**承载（命令替换里设的变量传不出来）。② `request_metadata_has_case_alias` 的 `"${entries[@]}"` 在空数组 + `set -u` 下会让 bash 3.2 以 **127** 终止（实测 3.2.57），而 127 是客户端专用码；补 `${#entries[@]}` 守卫。③ 缺 `iconv`/`base64` 时不再漏出 shell 原始诊断，改为受控消息（退出码保持 `2`，与同一文件的既有分支一致），并把文档里「`agentq` 客户端缺辅助命令退 127」的说法改正。 ④ `smoke/29` 过去只要求 jq 调用数达到下界，命令面收缩也照样通过；现逐条断言 11 个调用各自有输出、且 `doctor` 报出版本行。
   |  `smoke/05` 新增远端 254 透传与传输重试两例（旧客户端：`exit 255` 且被重试）；`smoke/29` 的 surface 检查以「移除 doctor」红证
