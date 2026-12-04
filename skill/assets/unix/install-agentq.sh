@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.67'
+agentq_version='0.1.68'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -2634,6 +2634,26 @@ recover_stale_maintenance_lock() {
         if [ -n "$maintenance_empty_residues" ]; then
             while IFS= read -r maintenance_empty_residue; do
                 [ -n "$maintenance_empty_residue" ] || continue
+                # READ it before deleting it.  The temporary is exactly where a
+                # live writer has already put its pid and identity, and throwing
+                # it away discarded the only evidence that this lock is OCCUPIED:
+                # the reclaim decision above rests on the directory mtime, so a
+                # suspended installer (laptop lid, SIGSTOP, slow disk) whose
+                # directory crossed the grace period had its lock rmdir'd while
+                # it was still running, and two installers then proceeded at once
+                # (measured by a review 2026-12-04 with a live pid in the temp).
+                # Returning here leaves the lock in place, and the caller reports
+                # "maintenance is already in progress" -- the true answer.
+                if read_lock_metadata "$maintenance_empty_residue" &&
+                    is_positive_integer "${lock_pid:-}"; then
+                    maintenance_empty_holder_state=''
+                    maintenance_empty_holder_state=$(process_identity_state "$lock_pid" 2>/dev/null) || true
+                    case "$maintenance_empty_holder_state" in
+                        alive:*)
+                            return 0
+                            ;;
+                    esac
+                fi
                 rm -f -- "$maintenance_empty_residue" 2>/dev/null || true
             done <<EOF
 $maintenance_empty_residues

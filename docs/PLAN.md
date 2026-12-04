@@ -439,6 +439,17 @@ jq 分支**，是本检查从来没有过的**执行证据**（`08` 仍只是间
      回收时，新任务对该 id 的 wait/logs 会一直答 6，直到有人用**旧 request id** lookup 清掉
      旧记录——烦人但安全。
 
+- **2026-12-05：Windows 维护锁形态「不一致」不成立（复核后不改）**
+  安装器审计报 P1，说 `install-agentq.ps1` 把维护锁建成**文件**而 `agentq-server`
+  要求**目录 + pid**，并称安装期间全机 agentq 调用会报不可重试的 `deployment_state`。
+  核对代码后是**误判**：服务端按平台分三种读法——unix 走目录 `.../pid`
+  （`agentq-server` 的 `case "$platform_kind" in unix)` 分支），windows 走
+  `read_lock_metadata "$maintenance_lock_directory"`（**把路径当文件读**），
+  两种都不匹配时还有一段通用文件分支按 pid+身份判 live/dead。所以 PowerShell
+  安装器建文件正是 Windows 侧契约要求；改成目录反而会让 Windows 侧读不到 pid。
+  审计的实测是在 macOS 上跑的 `unix` 分支，把那条「路径不是目录即不安全」的规则
+  当成了跨平台规则。**下轮若再报同一条，先看这个分支划分。**
+
 ### 2026-11-20 第五轮终审（只读 agent + Orca Codex，审的是 v0.1.35）——修 13 处，外加 1 条本轮自查发现的假阳性
 
 **已修（每条都先在主检出里独立复现，再改，再证明新锁会红）**：

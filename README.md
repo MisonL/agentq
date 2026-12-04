@@ -2,7 +2,7 @@
 
 Remote task queue over SSH, backed by [Pueue](https://github.com/Nukesor/pueue) 4.0.4.
 
-**Version:** 0.1.67 — the deployment unit (`skill/assets/`, 23 files) ships as one
+**Version:** 0.1.68 — the deployment unit (`skill/assets/`, 23 files) ships as one
 version; releases are tagged in git, indexed at the top of [`CHANGELOG.md`](CHANGELOG.md),
 and verified by the [`release.yml`](.github/workflows/release.yml) tag/version gate.
 
@@ -105,12 +105,19 @@ secret that does not exist today, so `npm.yml` stops after verifying the pack
 (see its own comment) and nothing has ever reached the registry. The workflow is
 green because it is a gate that reports "no credential" as a pass, not a failure.
 
-Until a credential is configured, install from this repository:
+Until a credential is configured, install from a **pinned checkout** of this
+repository (the tag must match the release you want; `main` moves):
 
 ```sh
-git clone https://github.com/MisonL/agentq.git
-node agentq/bin/agentq-skill.js --dest ~/.agents/skills/agentq
+git clone --depth 1 --branch v0.1.68 https://github.com/MisonL/agentq.git
+cd agentq && npm run verify:pack
+node bin/agentq-skill.js --dest ~/.agents/skills/agentq
+node bin/agentq-skill.js --dest ~/.agents/skills/agentq --check
 ```
+
+`--depth 1 --branch <tag>` clones exactly that tag; `verify:pack` checks that
+the 30 files in the checkout match what npm **would** ship, so a moving branch
+cannot silently give you a newer deployment unit than the tag you named.
 
 Once `NPM_TOKEN` exists, the same tag run publishes with no change to the
 workflow, and the commands below become the short path. Until then, treat them

@@ -252,6 +252,22 @@ function New-TemporaryPath {
                 [System.IO.FileShare]::None
             )
             $stream.Dispose()
+            # Narrow the mode BEFORE anything is written into the file.  On
+            # Unix, [File]::Open honours the ambient umask, so under the common
+            # 022 this file was group- and world-readable (measured 2026-12-04
+            # on pwsh 7.5/macOS: UserRead, UserWrite, GroupRead, OtherRead) while
+            # the POSIX twin creates a 0700 private directory first.  The file
+            # carries `-E` diagnostics and resolved paths, not credentials, but
+            # on a multi-user host "readable by everyone" is not the contract
+            # this client states.  Windows inherits a per-user temp ACL, so the
+            # narrowing is Unix-only -- and `$IsWindows` is absent only on
+            # PowerShell 5.1, which this client refuses anyway.
+            if (!$IsWindows) {
+                [System.IO.File]::SetUnixFileMode(
+                    $candidate,
+                    [System.IO.UnixFileMode]'UserRead, UserWrite'
+                )
+            }
             try {
                 Assert-NonReparseTemporaryFilePath -Path $candidate
             } catch {

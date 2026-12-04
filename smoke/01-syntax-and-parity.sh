@@ -2183,6 +2183,26 @@ version_windows_client=${version_windows_client%\"}
 version_readme_line=$(grep -m1 '^\*\*Version:\*\* ' "$root/README.md" || true)
 version_readme=${version_readme_line#\*\*Version:\*\* }
 version_readme=${version_readme%% *}
+# README also spells the version as a CLONE TAG (`--branch vX.Y.Z`) so a user
+# does not have to find the right tag by hand.  That is a SECOND version
+# record, and `version_check_record` above reads only the bold header -- so a
+# release that bumped the header but forgot the clone command would send
+# readers to the previous release while every static check stayed green.
+# Only `--branch vX.Y.Z` in a CLONE COMMAND is constrained: prose elsewhere
+# legitimately mentions older tags (a dated CI incident, for instance), and a
+# blanket "every vX.Y.Z in README" rule would report those as version drifts.
+version_readme_tags=$(grep -oE -- '--branch v[0-9]+\.[0-9]+\.[0-9]+' "$root/README.md" |
+    sed 's/^--branch //' | sort -u || true)
+while IFS= read -r readme_tag; do
+    [ -n "$readme_tag" ] || continue
+    if [ "$readme_tag" != "v$version_readme" ]; then
+        printf 'version FAILED: README names tag %s but the header says %s; a reader would install the wrong release\n' \
+            "$readme_tag" "$version_readme" >&2
+        failures=$((failures + 1))
+    fi
+done <<README_TAGS
+$version_readme_tags
+README_TAGS
 # The Skill itself records the deployment-unit version in its frontmatter: an
 # operator (or an agent loading the Skill) can tell which contract this copy
 # documents.  Added 2026-11-14 together with the SKILL.md split; it is a record

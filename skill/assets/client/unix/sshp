@@ -339,6 +339,14 @@ write_ssh_diagnostic_metadata() {
 }
 
 cleanup_ssh_runtime() {
+    # The ssh child first: it is backgrounded now, so exiting the shell without
+    # this leaves an orphan attached to the terminal.  Killing and reaping here
+    # means the same cleanup covers normal exit and every trapped signal.
+    if [ -n "${sshp_foreground_ssh_pid:-}" ]; then
+        kill "$sshp_foreground_ssh_pid" 2>/dev/null || true
+        wait "$sshp_foreground_ssh_pid" 2>/dev/null || true
+        sshp_foreground_ssh_pid=''
+    fi
     if [ -n "$windows_input_pid" ]; then
         kill "$windows_input_pid" 2>/dev/null || true
         wait "$windows_input_pid" 2>/dev/null || true
@@ -369,11 +377,23 @@ run_ssh_logged() {
     remove_runtime_file "$ssh_message_file" || fail 'cannot clear SSH diagnostic message'
     require_runtime_file "$ssh_log_file"
     require_runtime_file "$ssh_message_file"
-    if "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 2> "$ssh_message_file"; then
+    # Backgrounded and waited on, NOT run in the foreground.  A foreground ssh
+    # is opaque to the signal trap: the shell runs a trap only after the
+    # foreground command returns, so `kill -TERM <sshp-pid>` waited for the
+    # remote command to finish before the 130 and the temp-file cleanup could
+    # happen (measured by a review 2026-12-04: stub ssh sleeping 30s, TERM to
+    # the client, still running 15s later).  Terminal Ctrl-C hides this because
+    # the signal goes to the whole process group; a supervisor killing the
+    # client by pid does not.  The companion `agentq` client was fixed this way
+    # for the same reason and this file had not caught up.
+    "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 2> "$ssh_message_file" &
+    sshp_foreground_ssh_pid=$!
+    if wait "$sshp_foreground_ssh_pid"; then
         ssh_status=0
     else
         ssh_status=$?
     fi
+    sshp_foreground_ssh_pid=''
 
     require_runtime_file "$ssh_log_file"
     require_runtime_file "$ssh_message_file"
@@ -567,6 +587,7 @@ is_bounded_nonnegative_integer "$reconnect_delay" || fail 'SSHP_RECONNECT_DELAY 
 # if the cleanup ever stops being total, a bare trap body under `set -e` would
 # replace the session's exit code with the cleanup's -- the same accident the
 # signal slot refuses to depend on.
+sshp_foreground_ssh_pid=''
 trap 'cleanup_ssh_runtime || true' EXIT
 trap 'cleanup_ssh_runtime || true; exit 130' HUP INT TERM
 initialize_ssh_runtime
