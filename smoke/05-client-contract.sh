@@ -3166,7 +3166,12 @@ EOF
     while IFS= read -r shell_script; do
         lint_shell_file "$shell_script" "${shell_script#"$root"/}"
         shellcheck_scripts=$((shellcheck_scripts + 1))
-    done < <({ find "$root/smoke" -type f -name '*.sh'; printf '%s\n' "$root/run-tests.sh" "$root/sandbox.sh"; } | sort)
+    # `scripts/*.sh` joined the scope in 2026-12-04: `scripts/release-gate.sh`
+    # is the single gate both release workflows call, and it was the one shell
+    # file in the repository that nothing parsed.  A syntax error in it would
+    # only surface on a tag push -- the moment the wrong answer is most
+    # expensive.
+    done < <({ find "$root/smoke" -type f -name '*.sh'; printf '%s\n' "$root/run-tests.sh" "$root/sandbox.sh"; find "$root/scripts" -maxdepth 1 -type f -name '*.sh' 2>/dev/null; } | sort)
     # Zero in EITHER set means an enumeration failed, not that there was nothing
     # to check -- the same reasoning as the shell enumeration in smoke/01.
     if [ "$shellcheck_assets" -eq 0 ]; then

@@ -2327,6 +2327,13 @@ rm -rf -- "$version_calib"
 # constant name -- a path mentioned in a comment does not count, and neither
 # does the constant name on some other line.
 release_gate_workflow="$root/.github/workflows/release.yml"
+# The gate may live in a script the workflow CALLS instead of inline in the YAML
+# (2026-12-04: release and npm both call scripts/release-gate.sh, because two
+# inline copies of the same rules is how the two workflows came to check
+# different things).  The predicate therefore accepts a read in either file --
+# but the workflow must reference the script, or the gate is orphaned code that
+# nothing executes, which is the failure mode this rule exists to prevent.
+release_gate_script="$root/scripts/release-gate.sh"
 release_gate_reads() { # $1=workflow file, $2=repo-relative path, $3=marker -> 0 when ONE non-comment line carries both
     awk -v path="$2" -v marker="$3" '
         # A COMMENT line naming both things is not a read.  Measured 2026-11-04
@@ -2369,8 +2376,10 @@ release_gate_check() { # $1=file, $2=repo-relative path
         release_gate_gaps=$((release_gate_gaps + 1))
         return 0
     fi
-    if ! release_gate_reads "$release_gate_workflow" "$2" "$marker"; then
-        printf 'release-gate FAILED (release.yml never reads %s: a tag pushed at a tree whose %s disagrees with the installer would pass the release gate)\n' "$2" "$marker" >&2
+    if ! release_gate_reads "$release_gate_workflow" "$2" "$marker" &&
+        ! { [ -f "$release_gate_script" ] && release_gate_reads "$release_gate_script" "$2" "$marker"; }; then
+        printf 'release-gate FAILED (neither release.yml nor scripts/release-gate.sh reads %s: a tag pushed at a tree whose %s disagrees with it would ship)\n' \
+            "$1" "$marker" >&2
         release_gate_gaps=$((release_gate_gaps + 1))
     fi
 }

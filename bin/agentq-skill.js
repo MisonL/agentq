@@ -333,7 +333,7 @@ function main(argv) {
   // was overwritten and the command exited 0.
   if (nestedLinks.length > 0) {
     fail(
-      'destination contains symbolic links, refusing to write through them: ' +
+      'refusing to write through a symbolic link: destination contains ' +
         nestedLinks.join(', ')
     );
   }
