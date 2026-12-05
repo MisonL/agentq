@@ -2271,6 +2271,40 @@ if (!(Test-WindowsShellMarker -Result $shellGood)) {
     fi
 fi
 
+# --- the ssh child must still receive the caller's stdin --------------------
+# 0.1.68 backgrounded the ssh child in run_ssh_logged and gave it no stdin.
+# POSIX hands an asynchronous list /dev/null when the shell has no job control,
+# and sshp is such a shell -- so the two `ssh -tt` INTERACTIVE sessions ran on an
+# empty stdin (a session that cannot be typed into), and the Windows path lost
+# the pipe its remote script arrives on (`... < "$windows_input_pipe"`).  This
+# check stayed green through three releases because no case ever looked at what
+# the child got on fd 0.  Measured 2026-12-05: the pre-fix asset reads EOF here,
+# the fixed one reads the script sshp sends.
+stdin_stub_dir="$work/stdin-stub"
+mkdir -p "$stdin_stub_dir"
+cat >"$stdin_stub_dir/ssh" <<'SSHP_STDIN_STUB'
+#!/bin/sh
+if read -r line; then
+    printf 'read:%s\n' "$line" > "$SSHP_STDIN_RECORD"
+else
+    printf 'read:EOF\n' > "$SSHP_STDIN_RECORD"
+fi
+printf 'ok\n'
+SSHP_STDIN_STUB
+chmod 700 "$stdin_stub_dir/ssh"
+cases=$((cases + 1))
+printf 'sentinel-line\n' |
+    SSHP_STDIN_RECORD="$work/stdin-record" \
+    PATH="$stdin_stub_dir:$PATH" \
+    /bin/sh "$client" probe-host true >"$work/stdin-out" 2>"$work/stdin-err" || true
+if [ ! -f "$work/stdin-record" ]; then
+    printf '%s\n' 'sshp stdin: the stub ssh never ran, so this case proves nothing' >&2
+    failures=$((failures + 1))
+elif grep -q 'read:EOF' "$work/stdin-record"; then
+    printf '%s\n' 'sshp stdin: the ssh child got an EMPTY stdin; an interactive session would be untypable and the Windows script pipe would be lost' >&2
+    failures=$((failures + 1))
+fi
+
 if [ "$failures" -ne 0 ]; then
     printf 'sshp-contract: %s failure(s)\n' "$failures" >&2
     exit 1

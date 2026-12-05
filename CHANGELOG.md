@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.72](https://github.com/MisonL/agentq/releases/tag/v0.1.72)**（2026-12-05）— 修 0.1.68 引入的 P0：后台化的 ssh 子进程在非交互 shell 里拿到 `/dev/null` 作为 stdin，两处 `ssh -tt` 交互会话因此**无法输入**，Windows 路径也丢掉了承载远端脚本的管道。改为按帧保存 `0<&3`。
 - **[v0.1.71](https://github.com/MisonL/agentq/releases/tag/v0.1.71)**（2026-12-05）— 中断留下 `.agentq-wrapper-backup.*` 时不再无人处理：wrapper 在 → 冗余备份被回收；wrapper 不在 → 拒绝安装并打印把 wrapper 放回去的**确切命令**（此时那份备份是唯一副本）。
 - **[v0.1.70](https://github.com/MisonL/agentq/releases/tag/v0.1.70)**（2026-12-05）— Windows 安装器两处：预置二进制分支的空 `catch { }` 收窄为「只有哈希不符才回落到下载」（磁盘满/ACL 拒绝不再伪装成版本不符），事务目录名从 `$PID` 改为每轮随机 token（PID 复用不再把可自愈的重跑变成硬停）。
 - **[v0.1.69](https://github.com/MisonL/agentq/releases/tag/v0.1.69)**（2026-12-05）— 修 0.1.68 在 Windows PowerShell 5.1 上的回归：`$IsWindows` 在 5.1 里是 `$null`，`!$IsWindows` 为真，于是调了 .NET Framework 没有的 `SetUnixFileMode`，临时文件建不出来、客户端在探测前就挂了。改成能力探测（反射找方法 + `PlatformID::Unix`）。
@@ -99,6 +100,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-05  **0.1.72 —— 0.1.68 的 ssh 子进程 stdin 回归（P0）**。0.1.68 把 `run_ssh_logged` 里的 ssh 改成后台 `&` + `wait` 以让信号陷阱及时生效，但没有保留 stdin：POSIX 在无作业控制的 shell 里给异步列表装 `/dev/null`，而 sshp 正是这种 shell，于是两处 `ssh -tt` **交互会话**跑在空 stdin 上（终端里敲不进东西），Windows 路径也丢掉了 `< "$windows_input_pipe"` 送远程脚本的那条管道。第一次修错在把 `exec 3<&0` 放在**脚本启动时**——那保存的是脚本自己的 stdin，把调用方的重定向整个旁路掉了；正确做法是在**函数帧内**保存，且**探测必须在子 shell 里**——裸 `exec 3<&0` 在 fd 0 已关闭时（cron、被监管进程拉起）dash 会打 `0: Bad file descriptor` 并把 fd 3 留在坏状态；同伴 `agentq` 客户端早就记了这个陷阱，`sshp` 这次才跟上。`smoke/19` 三个版本一直绿，因为**没有任何用例看过子进程的 fd 0**；现已补一条：桩 ssh 读一行，读到 EOF 即失败（去掉 `0<&3` 立刻红，实测）。
+  |  `smoke/19` 158 例；红证：去掉 `0<&3` → 报 EMPTY stdin
 
 2026-12-05  **0.1.71 —— 中断留下的 wrapper 备份会永远堆着**。`.agentq-wrapper-backup.*` 只在本安装器里创建，成功路径会删掉它；但被中断时它留在 `~/.local/bin`，而**没有任何东西会看它**（实测跨三轮后续运行仍在，其中一轮成功）。它有两种相反含义，必须分开：wrapper 还在 → 备份是冗余的，可以回收；wrapper 不在 → 上一轮死在「wrapper 已移走、新的还没装」的窗口里，**备份是唯一副本**，删了就毁了恢复路径。现在按方向分开：前者按前缀+目录身份校验后删除，后者拒绝安装并打印 `mv -- '<备份>' '<目标>'` 的确切命令。**验证方式说明**：方向二与方向一都用函数级探针证明（拒绝 rc=2 且备份保留；回收 rc=0 且 wrapper 逐字节未变），**没有加进 smoke/11**——该检查共用同一个 sandbox HOME，插入独立 wrapper 状态的用例会污染后续 6 个用例（试过，已撤回），所以这里如实标为函数级证据，不是套件覆盖。
   |  函数级探针两方向均符合预期；`smoke/11` 57 例仍全绿

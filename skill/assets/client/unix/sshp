@@ -386,7 +386,31 @@ run_ssh_logged() {
     # the signal goes to the whole process group; a supervisor killing the
     # client by pid does not.  The companion `agentq` client was fixed this way
     # for the same reason and this file had not caught up.
-    "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 2> "$ssh_message_file" &
+    # `0<&3` is NOT decoration, and fd 3 must be saved HERE, not at startup.
+    # POSIX gives an asynchronous list stdin on /dev/null when the shell has no
+    # job control, and sshp is a non-interactive script -- so a bare `... &`
+    # handed ssh an EMPTY stdin, silently breaking the two `ssh -tt` INTERACTIVE
+    # sessions (a session that cannot be typed into).  Naming fd 0 explicitly
+    # does not help: /dev/null is installed before the command's own
+    # redirections.  Saving it from THIS FRAME does, because two callers supply
+    # ssh's input by redirecting the function itself -- the Windows session does
+    # `... < "$windows_input_pipe"` with the remote script in the pipe, and the
+    # interactive session hands over the terminal.  A startup-time `exec 3<&0`
+    # bypassed those pipes and fed the script's own stdin instead (caught by
+    # review 2026-12-05, after it had shipped in 0.1.68-0.1.71).
+    # The probe must run in a SUBSHELL: measured on dash 2026-12-05, a bare
+    # `exec 3<&0` with fd 0 closed prints `0: Bad file descriptor` and leaves
+    # fd 3 unusable, and the companion client documents the same shell giving
+    # up the whole script for it.  The probe is confined; the replay is guarded
+    # so a close between the two cannot abort under `set -e`.  A closed stdin
+    # falls back to /dev/null, which is what a bare background job would have
+    # handed the child anyway.
+    if ( exec 3<&0 ) 2>/dev/null; then
+        exec 3<&0 2>/dev/null || exec 3</dev/null
+    else
+        exec 3</dev/null
+    fi
+    "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 0<&3 2> "$ssh_message_file" &
     sshp_foreground_ssh_pid=$!
     if wait "$sshp_foreground_ssh_pid"; then
         ssh_status=0
