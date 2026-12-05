@@ -303,5 +303,5 @@ if [ "$failures" -ne 0 ]; then
     exit 1
 fi
 
-printf 'changelog-and-tags: index=%s tags=%s entries=%s newest-verified=yes order=descending\n' \
+printf 'changelog-and-tags checks passed: index=%s tags=%s entries=%s newest-verified=yes order=descending\n' \
     "$index_count" "$tag_count" "$total_entries"

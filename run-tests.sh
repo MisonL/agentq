@@ -178,8 +178,36 @@ while IFS= read -r check <&3; do
         # here the way it did in the old fixture suite.
         printf 'FAIL  %-28s exit=0 with no output\n' "$name"
         failures=$((failures + 1))
+    elif ! grep -q 'checks passed' "$output"; then
+        # exit 0 with output is NOT a verdict.  Every check in this suite ends
+        # with a `<name> checks passed: ...` line on success, and a check that
+        # aborted early, printed only a diagnostic, or wrote its complaint to
+        # stderr (merged into this file) has no such line.  Before this rule the
+        # runner fell through to `ok` with that diagnostic as the "summary"
+        # (measured 2026-12-05 by review: a fixture printing
+        # `diagnostic: FAILED but not verdict` and exiting 0 was reported as
+        # `ok` and the suite passed).
+        printf 'FAIL  %-28s exit=0 without a success summary (no "checks passed" line)\n' "$name"
+        failures=$((failures + 1))
     else
-        printf 'ok    %-28s %s\n' "$name" "$(tail -1 "$output")"
+        # ...and the summary must be the LAST line.  Anything printed after the
+        # verdict is by definition unreviewed by the verdict, which is exactly
+        # what a stray error or a late warning looks like.  Written as a `case`
+        # on a captured line, NOT `tail -1 | grep -q`: under `set -o pipefail` a
+        # quiet grep that finds its match exits early, tail takes EPIPE, and the
+        # pipeline's status is 141 -- which turns a FOUND match into "absent".
+        # smoke/01 has a rule for exactly that shape and it caught this on the
+        # first run.
+        summary_line=$(tail -1 "$output")
+        case "$summary_line" in
+            *'checks passed'*)
+                printf 'ok    %-28s %s\n' "$name" "$summary_line"
+                ;;
+            *)
+                printf 'FAIL  %-28s output continues after the success summary: %s\n' "$name" "$summary_line"
+                failures=$((failures + 1))
+                ;;
+        esac
     fi
     rm -f "$output"
 done

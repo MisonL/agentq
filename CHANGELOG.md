@@ -101,6 +101,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-06  **`run-tests.sh` 会把「exit 0 + 任意非空输出」当成通过**。这是 Codex worker 交付的 P1：一个只打印 `diagnostic: FAILED but not verdict` 就 `exit 0` 的检查，在旧 runner 下被记成 `ok`、`PASS checks: 1 ran, 0 failed`、整体退出 0——把抱怨写到 stderr 也一样，因为驱动把 stderr 并进同一文件。现在要求输出里有一行 `… checks passed: …`，且它必须是**最后一行**（结论之后还打印东西，按定义没被那个结论审过）。同时把 `smoke/31` 的摘要统一成同一词形（它原先说 `changelog-and-tags: index=…`，CI 的正则随之更新）。**第一版规则本身犯了两个错**：`tail -1 | grep -q` 在 `pipefail` 下把「匹配」读成「不匹配」（smoke/01 当场抓到），改成 `case`；「以文件名 slug 开头」这条规则被 `18-record-metadata-contract` 实际打印 `records-contract` 证伪，改成词形判定。
+  |  `./run-tests.sh` → 35 ran, 0 failed（1691s）；三条红形态在 /tmp 副本上各验一次，好 fixture 同时为绿
+
 2026-12-05  **0.1.73 —— 六路独立评审的修复，并合入未发布的 0.1.72**。未发布的 0.1.72 并入：0.1.68 把 `run_ssh_logged` 里的 ssh 改成后台 `&` + `wait` 却没保留 stdin——POSIX 在无作业控制的 shell 里给异步列表装 `/dev/null`，而 sshp 正是这种 shell，于是两处 `ssh -tt` 交互会话跑在空 stdin 上（终端里敲不进东西），Windows 路径也丢掉了送远程脚本的管道；第一版修错在脚本启动时保存 fd，会旁路调用方的重定向，正确做法是在函数帧内保存、探测留在子 shell（0.1.72 的 tag 与索引行已撤，内容随本版发布）。 评审六条：逐条都实测过、都能红：(1) `exec 3<&0 2>/dev/null` 在 POSIX 下把**当前 shell 的 fd 2 永久**指到 /dev/null，0.1.72 起客户端的诊断行、重连提示、`fail()` 全部静默，退出码却仍然正确——改为两条完整调用、探测留在子 shell；(2) wrapper 备份回收原来用 `find -print` 按行读，文件名含换行时后半段相对当前目录解析，**可删掉活 wrapper 并返回 0**——改为 `find -exec ... {} +`（argv 传参）并加 `-type f -user`；(3) 维护锁的活锁判断只认「看得见活进程」，`ps` 失败或元数据读不出反而删锁，且读了 identity 不比较——改为 `process_is_confirmed_dead`，判不出就保留；(4) PS 的预置二进制改用哈希**按值比较**，`Get-FileHash` 失败不再被 catch 当成「不是我们的、去下载」；(5) `smoke/19` 的 stdin 用例只 grep `read:EOF` 且被第二次 ssh 调用覆盖记录，喂 `/etc/hosts` 也全绿——改为按调用编号记录并断言 call1 等于调用方 sentinel；(6) `smoke/01` 的 README tag 规则只认 `--branch vX.Y.Z` 一种拼写，`--branch=`、引号、Tab、`-b` 全漏，且删掉 pin 后空集合直接通过——抽出提取器并加 10 条 fixture，空集合判红，报错带行号。
   |  `smoke/01`、`smoke/11`、`smoke/19` 全绿；六条假绿变异逐一红证（`--branch=`/引号/删 pin/外来 stdin/删 `0<&3`/换行文件名）
 

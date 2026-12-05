@@ -608,7 +608,7 @@ canonical 资产一致、坏参数被正确拒绝、命令集合没漂移。它�
 
 ### `run-tests.sh` 自身的防假绿
 
-`run-tests.sh` 自身有六道防假绿：**先 `bash -n` 每个检查，不通过就 FAIL**
+`run-tests.sh` 自身有七道防假绿：**先 `bash -n` 每个检查，不通过就 FAIL**
 （脚本在末行出现语法错误时仍可能以自身的 `exit 0` 收尾，退出码看不出问题——
 2026-09-20 实测：`exit 0` 后跟一个未闭合的 `if`，bash 打印
 `syntax error: unexpected end of file` 却仍退出 `0`）；`exit 0` 但无输出的检查记为
@@ -623,6 +623,14 @@ verified.`——**SKIP 不是 PASS**，而原先把提示放在总结行下方�
 记 SKIP 低报跑过的部分，记 ok 会让缺口读成全绿，故单列一桶并计入 NOT A FULL PASS；
 此前匹配还是大小写敏感的，`01` 的小写 `skipped(...)` 被记成 `0 skipped`、七个
 `.ps1` 未验而读作全绿。
+
+**第七道（2026-12-05 补）：`exit 0` 且输出非空**不等于**给出了结论。** 每个检查成功时都以 `… checks passed: …` 收尾，而原先的 `else` 分支只打印 `tail -1` 就记 ok——于是任何
+「提前中止只打了诊断」「把抱怨写到 stderr（被合并进同一文件）」的检查都成了 ok。实测
+（Codex worker 与本人各复现一次）：一个只打印 `diagnostic: FAILED but not verdict` 并
+`exit 0` 的 fixture，在旧 runner 下是 `ok` + `PASS checks: 1 ran, 0 failed`、退出码 0。
+现在要求：输出里有一行形如 `<任意前缀> checks passed: …`，且它必须是**最后一行**（打印在结论之后的任何东西，
+按定义没有被那个结论审过——兜底错误与迟到告警长的正是这样）。两条红形态在 `/tmp` 副本
+上各跑过一次，好 fixture 同时验证为绿。
 
 **第六道（2026-10-27 补）：本地也要做 NOT-covered 已知集合判定。** 第五桶 NCOV 的已知集合此前只写在 `ci.yml` 里，本地 `run-tests.sh` 只打印清单、不判定——实测两检查的夹具树上，一个声明 `staging=NOT-covered(needs-Windows)` 的未知名字得本地 `PASS ... 0 failed` 与 exit 0，同一份日志在 CI 闸门上退 1。现在已知集合只有一份（`smoke/not-covered-known.txt`），两个消费者同读；本地闸门还要求文件存在且非空（读不到的策略不得读成通过），并对子集判定做双向自检（未知名字必须被点名、已知名字必须静默）。红证：未知名字 → 本地退 1 并点名；同名改到已知集合内→ 退 0（对照组）；删掉已知文件 → 退 1；只留注释 → 两条同时点名、退 1；把判定函数改成恒返回空→ 自检报「failed its self-test」并退 1。
 
