@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.74](https://github.com/MisonL/agentq/releases/tag/v0.1.74)**（2026-12-06）— 维护锁的两条并发缺口：安装器在 `mkdir` 与写 pid 之间被挂起后，恢复者会覆盖新持有者的 pid，两个安装器同时持锁；`kill -0` 的 EPERM 被当成「进程已死」，别人持有的活锁会被回收。
 - **[v0.1.73](https://github.com/MisonL/agentq/releases/tag/v0.1.73)**（2026-12-05）— 六路评审的修复：`exec ... 2>/dev/null` 把客户端 stderr **永久**重定向到 /dev/null（0.1.72 引入）；wrapper 备份回收改为换行安全 + 仅限本人文件；维护锁改为失败关闭并比较 identity；PS 哈希改为按值比较；两条新检查的假绿（只认一种 `--branch` 拼写、只看最后一次 ssh 调用）补上。
 - **[v0.1.71](https://github.com/MisonL/agentq/releases/tag/v0.1.71)**（2026-12-05）— 中断留下 `.agentq-wrapper-backup.*` 时不再无人处理：wrapper 在 → 冗余备份被回收；wrapper 不在 → 拒绝安装并打印把 wrapper 放回去的**确切命令**（此时那份备份是唯一副本）。
 - **[v0.1.70](https://github.com/MisonL/agentq/releases/tag/v0.1.70)**（2026-12-05）— Windows 安装器两处：预置二进制分支的空 `catch { }` 收窄为「只有哈希不符才回落到下载」（磁盘满/ACL 拒绝不再伪装成版本不符），事务目录名从 `$PID` 改为每轮随机 token（PID 复用不再把可自愈的重跑变成硬停）。
@@ -100,6 +101,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-06  **0.1.74 —— 维护锁的两条并发缺口**（补跑的 Claude 评审发现）。(1) 安装器 B 在 `mkdir` 之后、写 pid 之前被 SIGSTOP/休眠挂起，超过宽限期后另一个安装器 A 把它当成空锁回收并写入自己的 pid；B 恢复后仍在原函数帧里，`mv -f` **覆盖** A 的 pid，于是两个安装器同时持锁，一起停服务、换树、重启——而 A 的写后校验读到的已经是 B 的 pid，察觉不到自己丢了锁。修法两道：`write_lock_metadata` 在发布前要求目标**不存在**（恢复者永远不能覆盖已发布的 pid），并校验锁目录身份与 `mkdir` 时记录的一致（目录被回收重建则拒绝）。(2) `process_identity_state` 只用 `kill -0` 判断存活，而同用户之外的进程返回 EPERM ⇒ 被当成「已死」，别人持有的活锁会被回收。现在 `kill -0` 失败后再问 `ps -p`：能看到就是活的；`ps` 报 1 才是真死；`ps` 本身答不上来（缺失、EAGAIN）算「无法判断」，按项目既有约定**保留**锁。写这段时又踩了一次 `if ! cmd; then $?` 取反陷阱，改成 `cmd || { x=$?; }` 后三支才对。
+  |  `smoke/11`、`smoke/01` 全绿；锁发布三支（空目录发布 / 已有 pid 拒绝 / 目录被替换拒绝）与存活三支（EPERM→活 / ps 无匹配→死 / ps 不可用→保留）各实测一次
 
 2026-12-06  **`run-tests.sh` 会把「exit 0 + 任意非空输出」当成通过**。这是 Codex worker 交付的 P1：一个只打印 `diagnostic: FAILED but not verdict` 就 `exit 0` 的检查，在旧 runner 下被记成 `ok`、`PASS checks: 1 ran, 0 failed`、整体退出 0——把抱怨写到 stderr 也一样，因为驱动把 stderr 并进同一文件。现在要求输出里有一行 `… checks passed: …`，且它必须是**最后一行**（结论之后还打印东西，按定义没被那个结论审过）。同时把 `smoke/31` 的摘要统一成同一词形（它原先说 `changelog-and-tags: index=…`，CI 的正则随之更新）。**第一版规则本身犯了两个错**：`tail -1 | grep -q` 在 `pipefail` 下把「匹配」读成「不匹配」（smoke/01 当场抓到），改成 `case`；「以文件名 slug 开头」这条规则被 `18-record-metadata-contract` 实际打印 `records-contract` 证伪，改成词形判定。
   |  `./run-tests.sh` → 35 ran, 0 failed（1691s）；三条红形态在 /tmp 副本上各验一次，好 fixture 同时为绿

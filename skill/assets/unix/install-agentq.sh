@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.73'
+agentq_version='0.1.74'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -173,11 +173,38 @@ process_identity_state() {
     lock_process_pid=$1
 
     is_positive_integer "$lock_process_pid" || return 1
-    if ! kill -0 "$lock_process_pid" 2>/dev/null; then
-        printf '%s\n' dead
-        return 0
+    # `kill -0` fails for BOTH "no such process" (ESRCH) and "not yours"
+    # (EPERM).  Reading either as dead let a second installer reclaim a lock
+    # that is genuinely held by a process owned by ANOTHER USER -- the shared
+    # install-path case (root installs to /usr/local, the operator's run sees
+    # the lock).  `ps -p` succeeds for a pid that exists regardless of owner,
+    # so it is what distinguishes the two (review 2026-12-06, P2).
+    if kill -0 "$lock_process_pid" 2>/dev/null; then
+        : # alive, and ours
+    else
+        # `kill -0` fails for BOTH "no such process" (ESRCH) and "not yours"
+        # (EPERM).  Reading either as dead let a second installer reclaim a lock
+        # that is genuinely held by a process owned by ANOTHER USER -- the shared
+        # install-path case (root installs to /usr/local, the operator's run sees
+        # the lock).  `ps -p` succeeds for a pid that exists regardless of owner.
+        #
+        # `cmd || { x=$?; }`, NOT `if ! cmd; then x=$?`: in the negated form `$?`
+        # is the status of the NEGATION (always 0 here).  This is written as the
+        # POSITIVE `if` above so the shape is visible to smoke/01's textual rule
+        # as well as correct at runtime.
+        LC_ALL=C ps -o pid= -p "$lock_process_pid" >/dev/null 2>&1 || {
+            lock_process_probe_status=$?
+            # `ps` answers 1 for "no such process" on both BSD and GNU.  Any
+            # other failure means ps itself could not answer (missing, EAGAIN, a
+            # truncated PATH), which is "cannot tell" -- and cannot-tell must not
+            # be reported as dead, or the lock is reclaimed on a guess.
+            if [ "$lock_process_probe_status" -eq 1 ]; then
+                printf '%s\n' dead
+                return 0
+            fi
+            return 1
+        }
     fi
-
     lock_process_identity=$(LC_ALL=C ps -o lstart= -p "$lock_process_pid" 2>/dev/null | awk '{$1 = $1; print}')
     [ -n "$lock_process_identity" ] || return 1
     printf 'alive:%s\n' "$lock_process_identity"
@@ -345,6 +372,29 @@ write_lock_metadata() {
         ! installer_path_is_safe "$lock_metadata_path"; then
         discard_lock_metadata_temporary || return 1
         return 1
+    fi
+    # Never REPLACE a pid that someone else published, and never publish into a
+    # lock directory this run no longer owns.  The chain this closes (review
+    # 2026-12-06): an installer stopped between `mkdir` and the write here looks
+    # like a stale EMPTY lock to the next run, which reclaims it and publishes
+    # its own pid; the stopped one then resumes inside its original function
+    # frame and `mv -f` overwrites that pid, so BOTH proceed -- two concurrent
+    # installs stopping the service and swapping the tree.  `-f` is the
+    # hazardous part: the reclaimer cannot see that it lost the lock, because
+    # its own write-after check re-reads a file that is now the other process's.
+    if ! installer_path_is_absent "$lock_metadata_path"; then
+        discard_lock_metadata_temporary || return 1
+        return 1
+    fi
+    if [ -n "${maintenance_lock_directory_identity:-}" ]; then
+        lock_metadata_directory_identity=$(installer_file_identity "$lock_metadata_directory") || {
+            discard_lock_metadata_temporary || return 1
+            return 1
+        }
+        if [ "$lock_metadata_directory_identity" != "$maintenance_lock_directory_identity" ]; then
+            discard_lock_metadata_temporary || return 1
+            return 1
+        fi
     fi
     if ! mv -f -- "$lock_metadata_temporary" "$lock_metadata_path"; then
         discard_lock_metadata_temporary || return 1
@@ -2908,12 +2958,19 @@ acquire_maintenance_lock() {
         # 2026-10-06).
         fail "failed to create the AgentQ maintenance lock: $maintenance_lock"
     fi
+    # The identity fixes the directory this run created, so write_lock_metadata
+    # can refuse to publish into a replacement (see the guard there).  Set
+    # unconditionally on the way out so a later operation-lock write in this
+    # same shell is not compared against a stale maintenance directory.
+    maintenance_lock_directory_identity=$(installer_file_identity "$maintenance_lock") ||
+        maintenance_lock_directory_identity=''
     if ! write_lock_metadata "$maintenance_lock/pid"; then
         if ! remove_uninitialized_maintenance_lock "$maintenance_lock"; then
             fail "failed to clean up the AgentQ maintenance lock after initialization failure: $maintenance_lock"
         fi
         fail "failed to initialize the AgentQ maintenance lock: $maintenance_lock"
     fi
+    maintenance_lock_directory_identity=''
     maintenance_lock_held=true
 }
 
