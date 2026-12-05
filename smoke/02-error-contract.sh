@@ -1502,8 +1502,8 @@ if [ "$failures" -ne 0 ]; then
     printf 'error-contract: %s failure(s)\n' "$failures" >&2
     exit 1
 fi
+printf 'error-contract return-2 audit: bare-functions=%s\n' "$return2_bare_funcs" >&2
 printf 'error-contract checks passed: cases=%s commands=%s runtime=synthetic reasons=asserted reason-sites=%s return2-sites=%s reason-gaps=%s pipe-fail-sites=%s piped-blocks=%s\n' \
     "$cases" \
     "$(printf '%s\n' $documented_commands | wc -l | tr -d ' ')" \
     "$reason_sites" "$return2_sites" "$reason_gap_count" "$pipe_site_count" "$pipe_regions"
-printf 'error-contract return-2 audit: bare-functions=%s\n' "$return2_bare_funcs" >&2
