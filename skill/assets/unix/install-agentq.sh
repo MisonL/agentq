@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.70'
+agentq_version='0.1.71'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -2243,6 +2243,52 @@ replace_service_file() {
     service_replaced=true
 }
 
+# A `.agentq-wrapper-backup.*` left by an interrupted run means one of two
+# things, and they need opposite handling:
+#
+#   - the live wrapper exists  -> the backup is redundant, and it is OUR file
+#     (a copy this installer made of a wrapper this installer wrote).  Nothing
+#     else in the repository ever removed it, so it simply accumulated: the
+#     audit found one surviving three later runs, including a successful one.
+#   - the live wrapper is MISSING -> the previous run died in the window between
+#     moving the wrapper away and installing the new one.  The backup is then the
+#     ONLY copy, and overwriting or deleting it destroys the restore path.
+#
+# Deleting unconditionally is therefore wrong, and so is refusing
+# unconditionally (a 60-byte leftover would block every install).  The two
+# directions are separated below, and the refusal names the exact command that
+# puts the wrapper back.
+reclaim_stale_wrapper_backups() {
+    # NO `local` here, on purpose: this installer passes its state as prefixed
+    # globals everywhere else, and declaring one local in a file that declares
+    # none makes every other function's bare `destination` write resolve through
+    # the dynamic scope into this frame (smoke/01's local-hazard rule caught
+    # exactly that when this function was first written with `local`).
+    reclaim_scan_directory=$1
+    reclaim_destination=$2
+
+    reclaim_stale_backups=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
+        -name '.agentq-wrapper-backup.*' -print 2>/dev/null) ||
+        fail "cannot inspect for leftover AgentQ wrapper backups: $reclaim_scan_directory"
+    [ -n "$reclaim_stale_backups" ] || return 0
+
+    if [ ! -f "$reclaim_destination" ] || [ -L "$reclaim_destination" ]; then
+        reclaim_stale_backup=$(printf '%s\n' "$reclaim_stale_backups" | head -1)
+        fail "refusing to install: an interrupted run left an AgentQ wrapper backup and the wrapper itself is missing. Restore it with: mv -- '$reclaim_stale_backup' '$reclaim_destination'"
+    fi
+
+    while IFS= read -r reclaim_stale_backup; do
+        [ -n "$reclaim_stale_backup" ] || continue
+        installer_regular_file_is_safe "$reclaim_stale_backup" ||
+            fail "refusing to remove unsafe AgentQ wrapper backup: $reclaim_stale_backup"
+        rm -f -- "$reclaim_stale_backup" ||
+            fail "failed to remove a leftover AgentQ wrapper backup: $reclaim_stale_backup"
+    done <<BACKUPS
+$reclaim_stale_backups
+BACKUPS
+    return 0
+}
+
 replace_wrapper() {
     wrapper_parent_directory=$(dirname "$wrapper_destination")
     installer_path_is_safe "$wrapper_parent_directory" ||
@@ -2254,6 +2300,7 @@ replace_wrapper() {
     installer_directory_is_safe "$wrapper_parent_directory" ||
         fail "wrapper destination parent is unsafe: $wrapper_parent_directory"
     require_installer_stage_file "$wrapper_destination" 'wrapper destination path'
+    reclaim_stale_wrapper_backups "$wrapper_parent_directory" "$wrapper_destination" || return 1
 
     if [ -e "$wrapper_destination" ] || [ -L "$wrapper_destination" ]; then
         wrapper_backup=$(create_installer_temporary_name "$wrapper_parent_directory" '.agentq-wrapper-backup') ||
