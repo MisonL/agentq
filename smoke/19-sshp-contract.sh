@@ -2275,33 +2275,58 @@ fi
 # 0.1.68 backgrounded the ssh child in run_ssh_logged and gave it no stdin.
 # POSIX hands an asynchronous list /dev/null when the shell has no job control,
 # and sshp is such a shell -- so the two `ssh -tt` INTERACTIVE sessions ran on an
-# empty stdin (a session that cannot be typed into), and the Windows path lost
-# the pipe its remote script arrives on (`... < "$windows_input_pipe"`).  This
-# check stayed green through three releases because no case ever looked at what
-# the child got on fd 0.  Measured 2026-12-05: the pre-fix asset reads EOF here,
-# the fixed one reads the script sshp sends.
+# empty stdin, and the Windows path lost the pipe its remote script arrives on.
+# This check stayed green through three releases because no case ever looked at
+# what the child got on fd 0.
+#
+# The first version of THIS case was itself a fake green: it let the stub
+# overwrite one record file, so the second ssh leg (the Windows probe, which
+# reads sshp's own script) hid what the first leg saw -- and it only rejected
+# `read:EOF`, so a child fed /etc/hosts, or a child whose FIRST call lost the
+# caller's data, still passed.  It now records every call and pins call 1 to the
+# caller's sentinel (measured 2026-12-05 by review: both mutants passed the old
+# form).
 stdin_stub_dir="$work/stdin-stub"
 mkdir -p "$stdin_stub_dir"
+stdin_record="$work/stdin-record"
 cat >"$stdin_stub_dir/ssh" <<'SSHP_STDIN_STUB'
 #!/bin/sh
-if read -r line; then
-    printf 'read:%s\n' "$line" > "$SSHP_STDIN_RECORD"
+count_file="$SSHP_STDIN_RECORD.count"
+calls=$(cat "$count_file" 2>/dev/null || echo 0)
+calls=$((calls + 1))
+printf '%s\n' "$calls" >"$count_file"
+if read -r stdin_line; then
+    printf 'call%s read:%s\n' "$calls" "$stdin_line" >>"$SSHP_STDIN_RECORD"
 else
-    printf 'read:EOF\n' > "$SSHP_STDIN_RECORD"
+    printf 'call%s read:EOF\n' "$calls" >>"$SSHP_STDIN_RECORD"
 fi
 printf 'ok\n'
 SSHP_STDIN_STUB
 chmod 700 "$stdin_stub_dir/ssh"
 cases=$((cases + 1))
 printf 'sentinel-line\n' |
-    SSHP_STDIN_RECORD="$work/stdin-record" \
-    PATH="$stdin_stub_dir:$PATH" \
+    SSHP_STDIN_RECORD="$stdin_record" \
+    SSHP_SSH="$stdin_stub_dir/ssh" \
+    HOME="$home" TMPDIR="$work/tmp" SSHP_RECONNECT_DELAY=0 \
+    PATH="$stdin_stub_dir:/usr/bin:/bin" \
     /bin/sh "$client" probe-host true >"$work/stdin-out" 2>"$work/stdin-err" || true
-if [ ! -f "$work/stdin-record" ]; then
-    printf '%s\n' 'sshp stdin: the stub ssh never ran, so this case proves nothing' >&2
+if [ ! -s "$stdin_record" ]; then
+    printf 'sshp stdin: the stub ssh recorded nothing, so this case proves nothing (stderr: %s)\n' \
+        "$(head -1 "$work/stdin-err" 2>/dev/null)" >&2
     failures=$((failures + 1))
-elif grep -q 'read:EOF' "$work/stdin-record"; then
-    printf '%s\n' 'sshp stdin: the ssh child got an EMPTY stdin; an interactive session would be untypable and the Windows script pipe would be lost' >&2
+elif ! grep -q '^call1 read:' "$stdin_record"; then
+    printf 'sshp stdin: no record of the FIRST ssh leg; the case cannot see the caller data it claims to check\n' >&2
+    sed 's/^/      /' "$stdin_record" >&2 || true
+    failures=$((failures + 1))
+elif grep -q 'read:EOF' "$stdin_record"; then
+    printf '%s\n' 'sshp stdin: an ssh child got an EMPTY stdin; an interactive session would be untypable and the Windows script pipe would be lost' >&2
+    sed 's/^/      /' "$stdin_record" >&2 || true
+    failures=$((failures + 1))
+elif ! grep -qx 'call1 read:sentinel-line' "$stdin_record"; then
+    # Non-empty is not enough: the child must see the CALLER'S bytes, not some
+    # other file the client happened to open.
+    printf 'sshp stdin: the first ssh leg did not receive the caller sentinel (expected exactly "call1 read:sentinel-line")\n' >&2
+    sed 's/^/      /' "$stdin_record" >&2 || true
     failures=$((failures + 1))
 fi
 

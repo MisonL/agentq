@@ -32,7 +32,7 @@ $expectedClientHash = "28b0756d54ec16ce13d78b251d086aa62e0057089cb27f793cd649f97
 $expectedDaemonHash = "aafa05e2f26cda9aff3eeb9be261e8f9f67752d1e9bb7fbcb47318e35c52ab1d"
 $releaseVersion = "4.0.4"
 $releaseBaseUrl = "https://github.com/Nukesor/pueue/releases/download/v$releaseVersion"
-$agentqVersion = "0.1.72"
+$agentqVersion = "0.1.73"
 $clientAssetName = "pueue-x86_64-pc-windows-msvc.exe"
 $daemonAssetName = "pueued-x86_64-pc-windows-msvc.exe"
 $gitBashPath = $null
@@ -2084,16 +2084,15 @@ function Copy-VerifiedPueueBinary {
         # pre-stage path silently stopped working.  The POSIX installer has
         # always drawn this line (hash mismatch -> download, copy failure ->
         # fail); this is the same line.
-        $stagedHashMatches = $false
-        try {
-            Assert-Sha256 -Path $ExistingPath -Expected $ExpectedHash
-            $stagedHashMatches = $true
-        } catch {
-            # Recorded, not swallowed: the message is kept for the download
-            # path's log so the reason the stage was skipped is on the record.
-            Write-Verbose "staged binary failed its hash check: $($_.Exception.Message)"
-        }
-        if ($stagedHashMatches) {
+        # Compare the VALUES, do not catch an exception.  An earlier attempt
+        # wrapped Assert-Sha256 in try/catch, which also swallowed Get-FileHash
+        # failures (ACL denied, I/O error) and re-read them as "not our build,
+        # download it" -- the very bug this branch was fixed for, one level
+        # down (measured by review 2026-12-05: chmod 000 on the staged file
+        # took the download path).  Reading the hash is allowed to fail loudly;
+        # only a hash that does not match falls through to the download.
+        $stagedActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ExistingPath).Hash.ToLowerInvariant()
+        if ($stagedActualHash -eq $ExpectedHash) {
             Install-StageAsset -SourcePath $ExistingPath -DestinationPath $DestinationPath
             return
         }

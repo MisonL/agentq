@@ -405,12 +405,27 @@ run_ssh_logged() {
     # so a close between the two cannot abort under `set -e`.  A closed stdin
     # falls back to /dev/null, which is what a bare background job would have
     # handed the child anyway.
+    # Two full invocations, not one with a computed redirection: a POSIX shell
+    # cannot parameterise `0<&3`.  Keep them identical.
+    ssh_stdin_duplicated=0
     if ( exec 3<&0 ) 2>/dev/null; then
-        exec 3<&0 2>/dev/null || exec 3</dev/null
-    else
-        exec 3</dev/null
+        # NO `2>/dev/null` ON THIS ONE.  `exec` with only redirections applies
+        # them to the CURRENT shell for good, so the earlier form sent this
+        # client's stderr to /dev/null for the rest of its life: every
+        # diagnostic, every reconnect notice, every `fail()` went silent while
+        # the exit codes stayed correct (measured by review 2026-12-05: old
+        # build printed "SSH diagnostic omitted for safety", new one printed
+        # nothing).  The probe above is safe to silence because it runs in a
+        # subshell.
+        if exec 3<&0; then
+            ssh_stdin_duplicated=1
+        fi
     fi
-    "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 0<&3 2> "$ssh_message_file" &
+    if [ "$ssh_stdin_duplicated" -eq 1 ]; then
+        "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 0<&3 2> "$ssh_message_file" &
+    else
+        "$ssh_binary" -E "$ssh_log_file" -o LogLevel=ERROR "$@" 2> "$ssh_message_file" &
+    fi
     sshp_foreground_ssh_pid=$!
     if wait "$sshp_foreground_ssh_pid"; then
         ssh_status=0
@@ -418,6 +433,13 @@ run_ssh_logged() {
         ssh_status=$?
     fi
     sshp_foreground_ssh_pid=''
+    if [ "$ssh_stdin_duplicated" -eq 1 ]; then
+        # Release the duplicate; otherwise this shell holds a second read end of
+        # the caller's stdin (a FIFO or pipe) until it exits.  The companion
+        # client closes its fd 9 here for the same reason.
+        exec 3<&-
+        ssh_stdin_duplicated=0
+    fi
 
     require_runtime_file "$ssh_log_file"
     require_runtime_file "$ssh_message_file"

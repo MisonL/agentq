@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.72'
+agentq_version='0.1.73'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -2267,25 +2267,35 @@ reclaim_stale_wrapper_backups() {
     reclaim_scan_directory=$1
     reclaim_destination=$2
 
-    reclaim_stale_backups=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
-        -name '.agentq-wrapper-backup.*' -print 2>/dev/null) ||
+    # NOT `find -print` piped into `while read`.  A file name may contain a
+    # newline, and a line-oriented loop splits it into two paths: the second
+    # half is resolved RELATIVE to the current directory, so the loop can delete
+    # a file outside this directory -- including the live wrapper, since the
+    # suite and the installer both run from a directory that contains one
+    # (measured by review 2026-12-05: a backup named
+    # `.agentq-wrapper-backup.x<newline>agentq` deleted the live wrapper here
+    # and the function still returned 0).  `find -exec ... {} +` hands the paths
+    # over as argv, so no name is ever re-split.
+    reclaim_stale_backup_count=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
+        -name '.agentq-wrapper-backup.*' -type f -print 2>/dev/null | wc -l | tr -d ' ') ||
         fail "cannot inspect for leftover AgentQ wrapper backups: $reclaim_scan_directory"
-    [ -n "$reclaim_stale_backups" ] || return 0
+    [ "${reclaim_stale_backup_count:-0}" != 0 ] || return 0
 
     if [ ! -f "$reclaim_destination" ] || [ -L "$reclaim_destination" ]; then
-        reclaim_stale_backup=$(printf '%s\n' "$reclaim_stale_backups" | head -1)
-        fail "refusing to install: an interrupted run left an AgentQ wrapper backup and the wrapper itself is missing. Restore it with: mv -- '$reclaim_stale_backup' '$reclaim_destination'"
+        # The message may name only ONE path, so it must be a real one.  This
+        # find exists for that single path; it never drives a deletion.
+        reclaim_stale_backup=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
+            -name '.agentq-wrapper-backup.*' -type f -print 2>/dev/null | head -1)
+        fail "refusing to install: an interrupted run left an AgentQ wrapper backup and the wrapper itself is missing. Restore it with: mv -- $(quote_shell_word "$reclaim_stale_backup") $(quote_shell_word "$reclaim_destination")"
     fi
 
-    while IFS= read -r reclaim_stale_backup; do
-        [ -n "$reclaim_stale_backup" ] || continue
-        installer_regular_file_is_safe "$reclaim_stale_backup" ||
-            fail "refusing to remove unsafe AgentQ wrapper backup: $reclaim_stale_backup"
-        rm -f -- "$reclaim_stale_backup" ||
-            fail "failed to remove a leftover AgentQ wrapper backup: $reclaim_stale_backup"
-    done <<BACKUPS
-$reclaim_stale_backups
-BACKUPS
+    # Only regular files OWNED BY THIS USER are reclaimed: the name alone is not
+    # proof of origin, and another user's file that happens to match must not be
+    # deleted by an installer running as root (review 2026-12-05, P2).
+    find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
+        -name '.agentq-wrapper-backup.*' -type f -user "$(id -u)" \
+        -exec rm -f -- {} + 2>/dev/null ||
+        fail "failed to remove a leftover AgentQ wrapper backup in: $reclaim_scan_directory"
     return 0
 }
 
@@ -2691,15 +2701,22 @@ recover_stale_maintenance_lock() {
                 # (measured by a review 2026-12-04 with a live pid in the temp).
                 # Returning here leaves the lock in place, and the caller reports
                 # "maintenance is already in progress" -- the true answer.
-                if read_lock_metadata "$maintenance_empty_residue" &&
-                    is_positive_integer "${lock_pid:-}"; then
-                    maintenance_empty_holder_state=''
-                    maintenance_empty_holder_state=$(process_identity_state "$lock_pid" 2>/dev/null) || true
-                    case "$maintenance_empty_holder_state" in
-                        alive:*)
-                            return 0
-                            ;;
-                    esac
+                # FAIL CLOSED.  The first version of this branch only returned
+                # early when it could positively SEE a live process; every
+                # failure -- an unreadable temporary, a `ps` that would not
+                # answer, a pid that no longer parses -- fell through to the
+                # rm below and destroyed the only evidence that the lock was
+                # held (measured by review 2026-12-05 with a live holder: the
+                # lock was reclaimed and a second installer proceeded).  It also
+                # ignored the identity it had just read, so a PID reused by an
+                # unrelated process pinned the lock forever.  `process_is_confirmed_dead`
+                # is the function that already answers this question correctly:
+                # it re-reads the state and compares the identity, and returns 1
+                # when the answer is "alive" OR "cannot tell" -- both of which
+                # must keep the lock.
+                read_lock_metadata "$maintenance_empty_residue" || return 0
+                if is_positive_integer "${lock_pid:-}"; then
+                    process_is_confirmed_dead "$lock_pid" "${lock_identity:-}" || return 0
                 fi
                 rm -f -- "$maintenance_empty_residue" 2>/dev/null || true
             done <<EOF

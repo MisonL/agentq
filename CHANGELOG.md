@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.73](https://github.com/MisonL/agentq/releases/tag/v0.1.73)**（2026-12-05）— 六路评审的修复：`exec ... 2>/dev/null` 把客户端 stderr **永久**重定向到 /dev/null（0.1.72 引入）；wrapper 备份回收改为换行安全 + 仅限本人文件；维护锁改为失败关闭并比较 identity；PS 哈希改为按值比较；两条新检查的假绿（只认一种 `--branch` 拼写、只看最后一次 ssh 调用）补上。
 - **[v0.1.72](https://github.com/MisonL/agentq/releases/tag/v0.1.72)**（2026-12-05）— 修 0.1.68 引入的 P0：后台化的 ssh 子进程在非交互 shell 里拿到 `/dev/null` 作为 stdin，两处 `ssh -tt` 交互会话因此**无法输入**，Windows 路径也丢掉了承载远端脚本的管道。改为按帧保存 `0<&3`。
 - **[v0.1.71](https://github.com/MisonL/agentq/releases/tag/v0.1.71)**（2026-12-05）— 中断留下 `.agentq-wrapper-backup.*` 时不再无人处理：wrapper 在 → 冗余备份被回收；wrapper 不在 → 拒绝安装并打印把 wrapper 放回去的**确切命令**（此时那份备份是唯一副本）。
 - **[v0.1.70](https://github.com/MisonL/agentq/releases/tag/v0.1.70)**（2026-12-05）— Windows 安装器两处：预置二进制分支的空 `catch { }` 收窄为「只有哈希不符才回落到下载」（磁盘满/ACL 拒绝不再伪装成版本不符），事务目录名从 `$PID` 改为每轮随机 token（PID 复用不再把可自愈的重跑变成硬停）。
@@ -100,6 +101,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-05  **0.1.73 —— 六路独立评审（4 只读 subagent + 2 Codex worker）的修复**。逐条都实测过、都能红：(1) `exec 3<&0 2>/dev/null` 在 POSIX 下把**当前 shell 的 fd 2 永久**指到 /dev/null，0.1.72 起客户端的诊断行、重连提示、`fail()` 全部静默，退出码却仍然正确——改为两条完整调用、探测留在子 shell；(2) wrapper 备份回收原来用 `find -print` 按行读，文件名含换行时后半段相对当前目录解析，**可删掉活 wrapper 并返回 0**——改为 `find -exec ... {} +`（argv 传参）并加 `-type f -user`；(3) 维护锁的活锁判断只认「看得见活进程」，`ps` 失败或元数据读不出反而删锁，且读了 identity 不比较——改为 `process_is_confirmed_dead`，判不出就保留；(4) PS 的预置二进制改用哈希**按值比较**，`Get-FileHash` 失败不再被 catch 当成「不是我们的、去下载」；(5) `smoke/19` 的 stdin 用例只 grep `read:EOF` 且被第二次 ssh 调用覆盖记录，喂 `/etc/hosts` 也全绿——改为按调用编号记录并断言 call1 等于调用方 sentinel；(6) `smoke/01` 的 README tag 规则只认 `--branch vX.Y.Z` 一种拼写，`--branch=`、引号、Tab、`-b` 全漏，且删掉 pin 后空集合直接通过——抽出提取器并加 10 条 fixture，空集合判红，报错带行号。
+  |  `smoke/01`、`smoke/11`、`smoke/19` 全绿；六条假绿变异逐一红证（`--branch=`/引号/删 pin/外来 stdin/删 `0<&3`/换行文件名）
 
 2026-12-05  **0.1.72 —— 0.1.68 的 ssh 子进程 stdin 回归（P0）**。0.1.68 把 `run_ssh_logged` 里的 ssh 改成后台 `&` + `wait` 以让信号陷阱及时生效，但没有保留 stdin：POSIX 在无作业控制的 shell 里给异步列表装 `/dev/null`，而 sshp 正是这种 shell，于是两处 `ssh -tt` **交互会话**跑在空 stdin 上（终端里敲不进东西），Windows 路径也丢掉了 `< "$windows_input_pipe"` 送远程脚本的那条管道。第一次修错在把 `exec 3<&0` 放在**脚本启动时**——那保存的是脚本自己的 stdin，把调用方的重定向整个旁路掉了；正确做法是在**函数帧内**保存，且**探测必须在子 shell 里**——裸 `exec 3<&0` 在 fd 0 已关闭时（cron、被监管进程拉起）dash 会打 `0: Bad file descriptor` 并把 fd 3 留在坏状态；同伴 `agentq` 客户端早就记了这个陷阱，`sshp` 这次才跟上。`smoke/19` 三个版本一直绿，因为**没有任何用例看过子进程的 fd 0**；现已补一条：桩 ssh 读一行，读到 EOF 即失败（去掉 `0<&3` 立刻红，实测）。
   |  `smoke/19` 158 例；红证：去掉 `0<&3` → 报 EMPTY stdin

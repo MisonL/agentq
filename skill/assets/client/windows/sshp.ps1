@@ -260,16 +260,23 @@ function New-TemporaryPath {
             # carries `-E` diagnostics and resolved paths, not credentials, but
             # on a multi-user host "readable by everyone" is not the contract
             # this client states.  Windows inherits a per-user temp ACL, so the
-            # narrowing is Unix-only -- and `$IsWindows` is absent only on
-            # PowerShell 5.1, which this client refuses anyway.
-            # Capability probe, NOT `$IsWindows`: that automatic variable does
-            # not exist in Windows PowerShell 5.1, where it is $null, so
-            # `!$IsWindows` is TRUE and this called a method .NET Framework does
-            # not have -- the temporary file was never created and the client
-            # died before its probe (measured in CI 2026-12-05: "expected message
-            # missing: remote dependency probe" on the 5.1 job).  Asking the
-            # binary whether the method and a Unix platform exist works on both
-            # interpreters and needs no version check.
+            # narrowing is Unix-only.
+            #
+            # Capability probe, NOT `$IsWindows`.  `$IsWindows`/`$IsLinux`/
+            # `$IsMacOS` are PowerShell CORE automatic variables: Windows
+            # PowerShell 5.1 -- which this client supports, and which CI runs
+            # this very file under -- does not define them.  0.1.68 wrote
+            # `if (!$IsWindows)`, and on 5.1 that either reads as $null (so the
+            # negation is TRUE and the code calls [System.IO.File]::SetUnixFileMode,
+            # which .NET Framework does not have) or, under Set-StrictMode, is a
+            # terminating error before the branch.  The client died before its
+            # probe either way (CI 2026-12-05: "expected message missing: remote
+            # dependency probe" on the 5.1 job).  Which of the two mechanisms
+            # fired was NOT established -- the symptom is identical -- so this
+            # comment names both rather than picking one.
+            #
+            # Asking the binary what it can do works on both interpreters and
+            # needs no version check.
             $setUnixMode = [System.IO.File].GetMethods() |
                 Where-Object { $_.Name -eq 'SetUnixFileMode' } |
                 Where-Object {

@@ -2188,21 +2188,105 @@ version_readme=${version_readme%% *}
 # record, and `version_check_record` above reads only the bold header -- so a
 # release that bumped the header but forgot the clone command would send
 # readers to the previous release while every static check stayed green.
-# Only `--branch vX.Y.Z` in a CLONE COMMAND is constrained: prose elsewhere
-# legitimately mentions older tags (a dated CI incident, for instance), and a
-# blanket "every vX.Y.Z in README" rule would report those as version drifts.
-version_readme_tags=$(grep -oE -- '--branch v[0-9]+\.[0-9]+\.[0-9]+' "$root/README.md" |
-    sed 's/^--branch //' | sort -u || true)
-while IFS= read -r readme_tag; do
-    [ -n "$readme_tag" ] || continue
+# Only a tag in a CLONE COMMAND is constrained: prose legitimately mentions
+# older tags (a dated CI incident, for instance).
+#
+# The first version of this rule matched the literal text `--branch vX.Y.Z`,
+# which is ONE of the spellings git accepts.  Review 2026-12-05 measured four
+# fake greens against it: `--branch=v0.1.71`, `--branch 'v0.1.71'`,
+# `--branch<TAB>v0.1.71`, and `-b v0.1.71` all kept the check green while
+# sending the reader to an old release, and DELETING the pin entirely was green
+# too (an empty list made the loop body never run).  The extractor is therefore
+# spelled out once, below, and exercised against fixtures.
+#
+# The extractor, shared with the fixtures so they cannot drift apart:
+#   - only lines that invoke `git clone` are considered;
+#   - the tag may be introduced by `--branch`, `--branch=`, or `-b`, followed by
+#     any run of blanks, and may be wrapped in single or double quotes;
+#   - the tag must be captured WHOLE: `vX.Y.Z-rc1` and a four-part
+#     `vX.Y.Z.<extra>` are DIFFERENT tags and are not folded onto `vX.Y.Z`.
+readme_clone_tags() {
+    python3 - "$1" <<'README_TAG_EXTRACTOR'
+import re, sys
+
+path = sys.argv[1]
+try:
+    text = open(path, encoding='utf-8').read()
+except OSError as error:
+    print('cannot read README: %s' % error, file=sys.stderr)
+    raise SystemExit(3)
+
+pattern = re.compile(
+    r'(?:--branch(?:=|[ \t]+)|-b[ \t]+)'
+    # The tag is captured WHOLE.  A `[0-9]+\.[0-9]+\.[0-9]+` capture folds a
+    # pre-release or a four-part tag onto the plain one, and the comparison then
+    # succeeds while the reader installs something else (measured 2026-12-05).
+    r'(?P<quote>[\'"]?)(?P<version>v[0-9][0-9A-Za-z._-]*)(?P=quote)'
+)
+found = []
+for number, line in enumerate(text.splitlines(), start=1):
+    if 'git clone' not in line:
+        continue
+    # A commented-out command is not a command.  Without this, the fixture below
+    # reports the tagged line it is supposed to ignore (measured 2026-12-05).
+    if line.lstrip().startswith('#'):
+        continue
+    for match in pattern.finditer(line):
+        found.append((number, match.group('version')))
+for number, tag in found:
+    print('%d %s' % (number, tag))
+README_TAG_EXTRACTOR
+}
+
+# The extractor is a guard, so the guard gets a self-test: each fixture is a line
+# the rule MUST see (or must not), taken from the four fake greens above.
+version_readme_fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/agentq-readme-tags.XXXXXX") || exit 1
+version_readme_extractor_check() {
+    fixture_label=$1
+    fixture_body=$2
+    fixture_expect=$3
+    printf '%s\n' "$fixture_body" > "$version_readme_fixture_dir/README.md"
+    fixture_got=$(readme_clone_tags "$version_readme_fixture_dir/README.md" 2>/dev/null |
+        awk '{ print $2 }' | sort -u | tr '\n' ' ')
+    fixture_got=${fixture_got% }
+    if [ "$fixture_got" != "$fixture_expect" ]; then
+        printf 'version FAILED: README tag extractor fixture %s expected [%s] got [%s]\n' \
+            "$fixture_label" "$fixture_expect" "$fixture_got" >&2
+        failures=$((failures + 1))
+    fi
+}
+version_readme_extractor_check 'space' 'git clone --depth 1 --branch v9.9.9 u' 'v9.9.9'
+version_readme_extractor_check 'equals' 'git clone --depth 1 --branch=v9.9.9 u' 'v9.9.9'
+version_readme_extractor_check 'single-quoted' "git clone --branch 'v9.9.9' u" 'v9.9.9'
+version_readme_extractor_check 'double-quoted' 'git clone --branch "v9.9.9" u' 'v9.9.9'
+version_readme_extractor_check 'tab' "$(printf 'git clone --branch\tv9.9.9 u')" 'v9.9.9'
+version_readme_extractor_check 'short-flag' 'git clone -b v9.9.9 u' 'v9.9.9'
+version_readme_extractor_check 'prerelease-is-not-the-tag' 'git clone --branch v9.9.9-rc1 u' 'v9.9.9-rc1'
+version_readme_extractor_check 'four-part-is-not-the-tag' 'git clone --branch v9.9.9.beta u' 'v9.9.9.beta'
+version_readme_extractor_check 'prose-is-ignored' 'An old release can be cloned with git -C x pull; see v1.2.3.' ''
+version_readme_extractor_check 'comment-is-ignored' '# git clone --branch v1.2.3 u' ''
+rm -rf "$version_readme_fixture_dir"
+
+version_readme_tags=$(readme_clone_tags "$root/README.md" 2>/dev/null || true)
+if [ -z "$version_readme_tags" ]; then
+    # An empty set is a FAILURE here, not a pass: the pin is the record, and a
+    # README that lost it sends the reader to a moving branch.
+    printf '%s\n' 'version FAILED: README has no pinned clone tag (no `git clone ... --branch vX.Y.Z`); a reader would track a moving branch' >&2
+    failures=$((failures + 1))
+fi
+while IFS= read -r readme_tag_line; do
+    [ -n "$readme_tag_line" ] || continue
+    readme_tag_number=${readme_tag_line%% *}
+    readme_tag=${readme_tag_line#* }
     if [ "$readme_tag" != "v$version_readme" ]; then
-        printf 'version FAILED: README names tag %s but the header says %s; a reader would install the wrong release\n' \
-            "$readme_tag" "$version_readme" >&2
+        printf 'version FAILED: README.md:%s names tag %s but the header says %s; a reader would install the wrong release\n' \
+            "$readme_tag_number" "$readme_tag" "$version_readme" >&2
         failures=$((failures + 1))
     fi
 done <<README_TAGS
 $version_readme_tags
 README_TAGS
+
 # The Skill itself records the deployment-unit version in its frontmatter: an
 # operator (or an agent loading the Skill) can tell which contract this copy
 # documents.  Added 2026-11-14 together with the SKILL.md split; it is a record
