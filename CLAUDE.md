@@ -115,6 +115,12 @@ workflow，超出部分静默不触发**）、在版本索引加一行并在日�
   的 linux job 用 `fetch-depth: 0` 检出让规则每次都真的跑（实测：浅克隆 `tags=0`、全量 `tags=35`，2026-11-19）。
 - 六向变异红证（幽灵 tag / 缺索引 / 重复索引 / 顺序颠倒 / 最新条目缺验证行 / 顶部倒填日期）都
   跑过并还原。
+- **打 tag 前先确认「本地 tag 集合」＝「已推送的 tag 集合」。** 2026-12-05 实测：0.1.72
+  被 amend 掉、tag 从未推送，但本地仍有它，于是 `smoke/31` 在本地绿、在 CI 的检出里红
+  （`version index names v0.1.72, but no such tag exists`），`release` 作业跟着红在
+  `tag-matches-recorded-version`。索引行必须能在**只有已推送 tag 的检出**里通过：比对
+  `git ls-remote --tags origin | wc -l` 与 `git tag | wc -l`，或在无 tag 的临时检出里
+  跑一次 `smoke/31`。tag 一旦推送就不能移动，所以这条只能在**打之前**守住。
 - **tag 用 annotated**：`git tag -a vX.Y.Z -m "..."`。`release.yml` 的
   `Require an annotated tag` 步骤会 re-fetch `refs/tags/<name>` 并对轻量 tag 退 1
   （2026-11-20 前它只比名字，是 smoke/31 规则 E 与这条注释发现的分叉）；
