@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.75](https://github.com/MisonL/agentq/releases/tag/v0.1.75)**（2026-12-06）— 服务端补上 0.1.74 只装在安装器里的两道锁守卫（发布不得覆盖已有 pid、`kill -0` 的 EPERM 不是死亡），并把陈旧锁回收改成原子改名旁置。
 - **[v0.1.74](https://github.com/MisonL/agentq/releases/tag/v0.1.74)**（2026-12-06）— 维护锁的两条并发缺口：安装器在 `mkdir` 与写 pid 之间被挂起后，恢复者会覆盖新持有者的 pid，两个安装器同时持锁；`kill -0` 的 EPERM 被当成「进程已死」，别人持有的活锁会被回收。
 - **[v0.1.73](https://github.com/MisonL/agentq/releases/tag/v0.1.73)**（2026-12-05）— 六路评审的修复：`exec ... 2>/dev/null` 把客户端 stderr **永久**重定向到 /dev/null（0.1.72 引入）；wrapper 备份回收改为换行安全 + 仅限本人文件；维护锁改为失败关闭并比较 identity；PS 哈希改为按值比较；两条新检查的假绿（只认一种 `--branch` 拼写、只看最后一次 ssh 调用）补上。
 - **[v0.1.71](https://github.com/MisonL/agentq/releases/tag/v0.1.71)**（2026-12-05）— 中断留下 `.agentq-wrapper-backup.*` 时不再无人处理：wrapper 在 → 冗余备份被回收；wrapper 不在 → 拒绝安装并打印把 wrapper 放回去的**确切命令**（此时那份备份是唯一副本）。
@@ -101,6 +102,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-06  **0.1.75 —— 服务端与安装器的锁竞态（多路评审）**。(1) 服务端 `acquire_operation_lock`/`acquire_request_lock` 仍是 `mkdir` → 写 pid → `mv -f`，恢复者会**覆盖**回收者的 pid，两个写者同时进记录读改写（请求锁即同一 request id 重复入队）；实测「对活持有者的锁目录调 `write_lock_metadata` 返回 0 且 pid 被换掉」。(2) 服务端 `process_identity_state` 把 `kill -0` 的 EPERM 当成死亡，别人持有的活锁会被回收。(3) 安装器的陈旧锁回收是「读后删」，两个回收者里慢的那个会删掉赢家的锁并继续——评审用确定性调度桩复现出「R2 返回 0 同时 R1 的活锁消失」；改为整目录原子改名旁置、在独占副本上复核、活锁原样放回。另修：wrapper 备份计数的 `find|wc|tr` 吞掉 `find` 失败（守卫被静默跳过）、`previous_root_moved` 置位晚于身份记录、身份捕获失败留下空锁目录、`install-client.sh --help` 的未加引号 heredoc 会**执行**帮助文本里的反引号（真打印 `--bin-dir: command not found` 并吞掉那句话）、`run-tests.sh` 的「打印了失败却 exit 0」检测漏掉 `FAIL:`/`FAILED:`/缩进形态。客户端定向 TERM 被命令替换推迟（实测 31s）与 `PATH` ssh 不可 exec 退 127 静默，两条**未修**，复现与修法见 `docs/PLAN.md`。
+  |  全量 35 ran / 0 failed；锁发布四支、存活三支、陈旧回收四支各实测；`cmp` 两份服务端为 0
 
 2026-12-06  **0.1.74 —— 维护锁的两条并发缺口**（补跑的 Claude 评审发现）。(1) 安装器 B 在 `mkdir` 之后、写 pid 之前被 SIGSTOP/休眠挂起，超过宽限期后另一个安装器 A 把它当成空锁回收并写入自己的 pid；B 恢复后仍在原函数帧里，`mv -f` **覆盖** A 的 pid，于是两个安装器同时持锁，一起停服务、换树、重启——而 A 的写后校验读到的已经是 B 的 pid，察觉不到自己丢了锁。修法两道：`write_lock_metadata` 在发布前要求目标**不存在**（恢复者永远不能覆盖已发布的 pid），并校验锁目录身份与 `mkdir` 时记录的一致（目录被回收重建则拒绝）。(2) `process_identity_state` 只用 `kill -0` 判断存活，而同用户之外的进程返回 EPERM ⇒ 被当成「已死」，别人持有的活锁会被回收。现在 `kill -0` 失败后再问 `ps -p`：能看到就是活的；`ps` 报 1 才是真死；`ps` 本身答不上来（缺失、EAGAIN）算「无法判断」，按项目既有约定**保留**锁。写这段时又踩了一次 `if ! cmd; then $?` 取反陷阱，改成 `cmd || { x=$?; }` 后三支才对。
   |  `smoke/11`、`smoke/01` 全绿；锁发布三支（空目录发布 / 已有 pid 拒绝 / 目录被替换拒绝）与存活三支（EPERM→活 / ps 无匹配→死 / ps 不可用→保留）各实测一次

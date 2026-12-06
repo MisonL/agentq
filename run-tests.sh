@@ -85,7 +85,7 @@ while IFS= read -r check <&3; do
         printf 'FAIL  %-28s exit=%s\n' "$name" "$status"
         sed 's/^/      /' "$output"
         failures=$((failures + 1))
-    elif grep -qE '^FAIL([ ]|$)' "$output"; then
+    elif grep -qE '^[[:space:]]*(FAIL|FAILED)([:[:space:]]|$)' "$output"; then
         # A check that PRINTS a top-level failure line and then exits 0 is
         # contradicting itself, and the exit code was the only thing consulted
         # here -- so the contradiction read as `ok`.  This is the same shape as
@@ -96,8 +96,13 @@ while IFS= read -r check <&3; do
         # verdict counter and the exit code stop agreeing.  Anchored at column
         # zero on purpose: detail lines are printed with `<check>: ...` or
         # echoed subprocess output, and matching those would fire on every
-        # check that reports the failure of something it tested.
-        printf 'FAIL  %-28s exit=0 but printed a FAIL line: %s\n' "$name" "$(grep -E '^FAIL([ ]|$)' "$output" | head -1)"
+        # check that reports the failure of something it tested.  `FAIL: x`,
+        # `FAILED: x` and an indented `FAIL` were all reported as `ok` by the
+        # first version of this rule (measured with fixtures by review
+        # 2026-12-06), so the anchor now tolerates leading blanks and the two
+        # colon/space forms.  No smoke check prints a column-zero detail line in
+        # any of those shapes, so the arm still costs nothing.
+        printf 'FAIL  %-28s exit=0 but printed a FAIL line: %s\n' "$name" "$(grep -E '^[[:space:]]*(FAIL|FAILED)([:[:space:]]|$)' "$output" | head -1)"
         failures=$((failures + 1))
     elif ! grep -q 'SKIPPED' "$output" &&
          zero_cases=$(grep -oE '\bcases=([0-9]+)' "$output" | head -1 | grep -oE '[0-9]+$') &&

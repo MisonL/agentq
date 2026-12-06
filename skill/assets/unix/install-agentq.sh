@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.74'
+agentq_version='0.1.75'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -386,15 +386,21 @@ write_lock_metadata() {
         discard_lock_metadata_temporary || return 1
         return 1
     fi
-    if [ -n "${maintenance_lock_directory_identity:-}" ]; then
-        lock_metadata_directory_identity=$(installer_file_identity "$lock_metadata_directory") || {
-            discard_lock_metadata_temporary || return 1
-            return 1
-        }
-        if [ "$lock_metadata_directory_identity" != "$maintenance_lock_directory_identity" ]; then
-            discard_lock_metadata_temporary || return 1
-            return 1
-        fi
+    # The caller's recorded identity is REQUIRED, not optional.  An "if set"
+    # test here meant a caller that forgot to record it -- or a capture that
+    # failed -- published without the check at all, which is the fail-open this
+    # guard exists to remove.  (There is one call site today.)
+    if [ -z "${maintenance_lock_directory_identity:-}" ]; then
+        discard_lock_metadata_temporary || return 1
+        return 1
+    fi
+    lock_metadata_directory_identity=$(installer_file_identity "$lock_metadata_directory") || {
+        discard_lock_metadata_temporary || return 1
+        return 1
+    }
+    if [ "$lock_metadata_directory_identity" != "$maintenance_lock_directory_identity" ]; then
+        discard_lock_metadata_temporary || return 1
+        return 1
     fi
     if ! mv -f -- "$lock_metadata_temporary" "$lock_metadata_path"; then
         discard_lock_metadata_temporary || return 1
@@ -2326,16 +2332,20 @@ reclaim_stale_wrapper_backups() {
     # `.agentq-wrapper-backup.x<newline>agentq` deleted the live wrapper here
     # and the function still returned 0).  `find -exec ... {} +` hands the paths
     # over as argv, so no name is ever re-split.
-    reclaim_stale_backup_count=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
-        -name '.agentq-wrapper-backup.*' -type f -print 2>/dev/null | wc -l | tr -d ' ') ||
+    # `find ... | wc -l` reports the status of `tr`, so an unreadable scan
+    # directory read as "no backups" and `|| fail` could never fire -- the guard
+    # was silently skipped in exactly the state it exists for (review
+    # 2026-12-06).  `-print -quit` stops at the first hit, needs no pipeline, and
+    # keeps find's own exit status.
+    reclaim_stale_backup_first=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
+        -name '.agentq-wrapper-backup.*' -type f -print -quit 2>/dev/null) ||
         fail "cannot inspect for leftover AgentQ wrapper backups: $reclaim_scan_directory"
-    [ "${reclaim_stale_backup_count:-0}" != 0 ] || return 0
+    [ -n "${reclaim_stale_backup_first:-}" ] || return 0
 
     if [ ! -f "$reclaim_destination" ] || [ -L "$reclaim_destination" ]; then
         # The message may name only ONE path, so it must be a real one.  This
         # find exists for that single path; it never drives a deletion.
-        reclaim_stale_backup=$(find "$reclaim_scan_directory" -mindepth 1 -maxdepth 1 \
-            -name '.agentq-wrapper-backup.*' -type f -print 2>/dev/null | head -1)
+        reclaim_stale_backup=$reclaim_stale_backup_first
         fail "refusing to install: an interrupted run left an AgentQ wrapper backup and the wrapper itself is missing. Restore it with: mv -- $(quote_shell_word "$reclaim_stale_backup") $(quote_shell_word "$reclaim_destination")"
     fi
 
@@ -2620,6 +2630,83 @@ remove_maintenance_lock() {
     return 0
 }
 
+restore_reclaimed_maintenance_lock() {
+    # Put a lock directory back after a reclaim attempt decided it was NOT stale,
+    # and PROVE the rename happened: `mv` returning 0 is not the end of it here,
+    # because a caller that returns while the directory sits in the stash path
+    # leaves the next run looking at no lock at all.
+    maintenance_restore_path=$1
+    maintenance_restore_stash=$2
+
+    [ -n "$maintenance_restore_path" ] && [ -n "$maintenance_restore_stash" ] || return 1
+    if ! mv -- "$maintenance_restore_stash" "$maintenance_restore_path" 2>/dev/null; then
+        return 1
+    fi
+    installer_directory_is_safe "$maintenance_restore_path" || return 1
+    installer_path_is_absent "$maintenance_restore_stash" || return 1
+    return 0
+}
+
+reclaim_maintenance_lock_atomically() {
+    # Reclaim a lock that has been judged stale -- by RENAMING it aside first.
+    #
+    # The previous shape was read -> rm pid -> rmdir.  Two reclaimers racing
+    # through that window both read the same stale pid; the faster one deleted
+    # it, rmdir'd, mkdir'd and published its own lock; the slower one then
+    # deleted the WINNER's pid and rmdir'd the WINNER's directory.  Both
+    # returned success and both installers proceeded, which is the one thing the
+    # maintenance lock exists to prevent (review 2026-12-06, reproduced with a
+    # deterministic scheduling stub: R2 returned 0 while R1's live lock was
+    # gone).
+    #
+    # `mv` is atomic: after it succeeds this run is the only writer of that
+    # directory, so every judgement below is made on an object nobody else can
+    # reach -- and if the judgement says "still held", the directory is put back
+    # instead of destroyed.  Availability can suffer for the duration of one
+    # stat; safety cannot.
+    maintenance_reclaim_path=$1
+    maintenance_reclaim_stash=''
+
+    [ -n "$maintenance_reclaim_path" ] || return 1
+    maintenance_reclaim_stash="$maintenance_reclaim_path.reclaim.$$"
+    if ! mv -- "$maintenance_reclaim_path" "$maintenance_reclaim_stash" 2>/dev/null; then
+        return 1
+    fi
+    # A rename that "succeeded" without moving anything is the failure this rule
+    # exists for: everything below judges the stash, so the stash must BE there
+    # and the original must be gone before anything is decided about it.
+    installer_directory_is_safe "$maintenance_reclaim_stash" || return 1
+    installer_path_is_absent "$maintenance_reclaim_path" || return 1
+    if [ -e "$maintenance_reclaim_stash/pid" ] || [ -L "$maintenance_reclaim_stash/pid" ]; then
+        # Fail closed: an unreadable, malformed or ALIVE holder means the earlier
+        # "stale" verdict was wrong (we renamed a live lock away), and the only
+        # correct move is to put it back.  Never delete on a guess.
+        if ! read_lock_metadata "$maintenance_reclaim_stash/pid" ||
+            ! is_positive_integer "${lock_pid:-}" ||
+            ! process_is_confirmed_dead "${lock_pid:-}" "${lock_identity:-}"; then
+            if ! restore_reclaimed_maintenance_lock "$maintenance_reclaim_path" "$maintenance_reclaim_stash"; then
+                fail "AgentQ maintenance lock was moved aside and cannot be restored; it is at $maintenance_reclaim_stash"
+            fi
+            return 1
+        fi
+        if ! remove_installer_file "$maintenance_reclaim_stash/pid"; then
+            restore_reclaimed_maintenance_lock "$maintenance_reclaim_path" "$maintenance_reclaim_stash" ||
+                fail "AgentQ maintenance lock was moved aside and cannot be restored; it is at $maintenance_reclaim_stash"
+            return 1
+        fi
+    fi
+    if ! rmdir -- "$maintenance_reclaim_stash" 2>/dev/null; then
+        if [ -e "$maintenance_reclaim_stash" ] || [ -L "$maintenance_reclaim_stash" ]; then
+            # It holds something that is not ours to delete.  Give the lock back
+            # so the caller's message names the path the operator expects.
+            restore_reclaimed_maintenance_lock "$maintenance_reclaim_path" "$maintenance_reclaim_stash" ||
+                fail "AgentQ maintenance lock was moved aside and cannot be restored; it is at $maintenance_reclaim_stash"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 release_maintenance_lock() {
     maintenance_release_status=0
     maintenance_release_expected_pid=''
@@ -2820,7 +2907,7 @@ EOF
             ! process_is_confirmed_dead "$lock_pid" "$lock_identity"; then
             fail "cannot confirm stale AgentQ maintenance lock: $maintenance_lock"
         fi
-        if ! remove_maintenance_lock "$maintenance_lock" "$maintenance_recovery_expected_pid" "$maintenance_recovery_expected_identity"; then
+        if ! reclaim_maintenance_lock_atomically "$maintenance_lock"; then
             fail "cannot recover stale AgentQ maintenance lock: $maintenance_lock"
         fi
     fi
@@ -2962,8 +3049,13 @@ acquire_maintenance_lock() {
     # can refuse to publish into a replacement (see the guard there).  Set
     # unconditionally on the way out so a later operation-lock write in this
     # same shell is not compared against a stale maintenance directory.
-    maintenance_lock_directory_identity=$(installer_file_identity "$maintenance_lock") ||
+    # If the directory we just created cannot be identified, publishing a pid
+    # into it is a guess; refuse instead of skipping the guard.
+    if ! maintenance_lock_directory_identity=$(installer_file_identity "$maintenance_lock"); then
         maintenance_lock_directory_identity=''
+        remove_uninitialized_maintenance_lock "$maintenance_lock" || true
+        fail "failed to identify the AgentQ maintenance lock directory: $maintenance_lock"
+    fi
     if ! write_lock_metadata "$maintenance_lock/pid"; then
         if ! remove_uninitialized_maintenance_lock "$maintenance_lock"; then
             fail "failed to clean up the AgentQ maintenance lock after initialization failure: $maintenance_lock"
@@ -3397,6 +3489,11 @@ if [ "$previous_install" = true ]; then
     if ! move_installer_tree "$agentq_home" "$backup_home" 'previous AgentQ root'; then
         fail 'failed to move the previous AgentQ root into the transaction backup'
     fi
+    # Set this BEFORE recording the identity: if the identity capture fails and
+    # the run aborts, rollback has to know the previous root now lives in the
+    # backup, or it will not move it back and the tree stays split (review
+    # 2026-12-06, P3).
+    previous_root_moved=true
     if ! backup_home_identity=$(installer_file_identity "$backup_home"); then
         fail "failed to record the transaction backup identity: $backup_home"
     fi

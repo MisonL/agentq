@@ -11,9 +11,13 @@ staged_sshp_path=''
 check_only=false
 
 usage() {
-    cat <<EOF
-Usage: $program [--check] [--bin-dir <directory>]
-
+    # The body below is a QUOTED heredoc.  With `<<EOF` the backticks in this
+    # help text were command substitution: `--help` RAN `--bin-dir ""`, printed
+    # `--bin-dir: command not found` to stderr, and dropped the phrase from its
+    # own usage line (found by review 2026-12-06).  The only expansion needed is
+    # the program name, so that one line is printed separately.
+    printf 'Usage: %s [--check] [--bin-dir <directory>]\n\n' "$program"
+    cat <<'AGENTQ_CLIENT_USAGE'
 Install the POSIX AgentQ and sshp clients for the current user.
 
 With --check, verify that both destination clients match the canonical assets
@@ -25,7 +29,7 @@ Environment:
                           treated as unset and the default (~/.local/bin) is
                           used; this is NOT the same as `--bin-dir ""`, which
                           is refused.
-EOF
+AGENTQ_CLIENT_USAGE
 }
 
 fail() {

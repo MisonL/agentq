@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.74'
+agentq_version='0.1.75'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -871,9 +871,28 @@ process_identity_state() {
 
     case "$platform_kind" in
         unix)
-            if ! kill -0 "$process_pid" 2>/dev/null; then
-                printf '%s\n' dead
-                return 0
+            # `kill -0` fails for BOTH "no such process" (ESRCH) and "not yours"
+            # (EPERM).  Reading either as dead let a live lock owned by ANOTHER
+            # USER be reclaimed -- a root-run server or installer on a shared
+            # install root (review 2026-12-06; the same fix shipped for the
+            # installer in 0.1.74).  `ps -p` succeeds for a pid that exists
+            # regardless of owner, so it is what tells the two apart.
+            if kill -0 "$process_pid" 2>/dev/null; then
+                : # alive, and ours
+            else
+                # `cmd || { x=$?; }`, not `if ! cmd; then x=$?`: in the negated
+                # form `$?` is the status of the NEGATION (always 0).
+                LC_ALL=C ps -o pid= -p "$process_pid" >/dev/null 2>&1 || {
+                    process_probe_status=$?
+                    # `ps` answers 1 for "no such process" on both BSD and GNU.
+                    # Anything else means ps could not answer, which is "cannot
+                    # tell" -- and cannot-tell must not be reported as dead.
+                    if [ "$process_probe_status" -eq 1 ]; then
+                        printf '%s\n' dead
+                        return 0
+                    fi
+                    return 1
+                }
             fi
             observed_identity=$(LC_ALL=C ps -o lstart= -p "$process_pid" 2>/dev/null | awk '{$1 = $1; print}')
             [ -n "$observed_identity" ] || return 1
@@ -1639,9 +1658,11 @@ EOF
 
 write_lock_metadata() {
     local lock_path=$1
+    local expected_directory_identity=$2
     local lock_directory=''
     local lock_parent_directory=''
     local temporary_path=''
+    local observed_directory_identity=''
 
     path_chain_is_safe "$lock_path" || return 1
     if [ -z "$current_lock_pid" ] || [ -z "$current_lock_identity" ]; then
@@ -1670,6 +1691,24 @@ write_lock_metadata() {
     [ ! -L "$lock_directory" ] || return 1
     [ ! -L "$lock_path" ] || return 1
     [ -d "$lock_directory" ] || return 1
+    # The caller's recorded directory identity is REQUIRED.  An installer that
+    # stops between `mkdir` and this write looks like a stale EMPTY lock; the
+    # next run reclaims it and publishes its own pid; the stopped one then
+    # resumes inside its original frame and `mv -f` REPLACES that pid, so BOTH
+    # hold the lock -- for the request lock that means one request id enqueued
+    # twice (review 2026-12-06, measured: a live holder's pid file was replaced
+    # and write_lock_metadata returned 0).  The installer got this guard in
+    # 0.1.74; this is the same function on the server.
+    if [ -z "$expected_directory_identity" ]; then
+        return 1
+    fi
+    observed_directory_identity=$(temporary_file_identity "$lock_directory") || return 1
+    [ "$observed_directory_identity" = "$expected_directory_identity" ] || return 1
+    if [ -e "$lock_path" ] || [ -L "$lock_path" ]; then
+        # Someone else already published into this directory.  `-f` on the
+        # rename is exactly what makes overwriting possible, so refuse here.
+        return 1
+    fi
     temporary_path=$(make_temporary_file "$lock_directory" '.agentq-lock-metadata') || return 1
     if ! write_temporary_contents "$temporary_path" "$(printf '%s\t%s' "$current_lock_pid" "$current_lock_identity")" ||
         ! install_temporary_file "$temporary_path" "$lock_path"; then
@@ -2238,6 +2277,7 @@ recover_stale_operation_lock_for_read() {
 acquire_operation_lock() {
     local candidate="$operation_lock_directory"
     local candidate_parent
+    local candidate_identity=''
     local attempt=0
     local lock_pid=''
     local lock_identity=''
@@ -2267,16 +2307,25 @@ acquire_operation_lock() {
         [ ! -L "$candidate_parent" ] || fail "invalid AgentQ operation lock parent path: $candidate_parent"
         [ ! -L "$candidate" ] || fail "invalid AgentQ operation lock path: $candidate"
         if mkdir -- "$candidate" 2>/dev/null; then
-            if ! write_lock_metadata "$candidate/pid"; then
+            if ! candidate_identity=$(temporary_file_identity "$candidate") ||
+                ! write_lock_metadata "$candidate/pid" "$candidate_identity"; then
                 # Give the directory back before retrying.  Leaving it made the
                 # next `mkdir` fail for a reason unrelated to contention, and the
                 # leftover then had to age past the stale-lock grace before
                 # anyone could reclaim it -- so one failed initialisation cost the
                 # whole retry budget AND blocked the next command for seconds.
-                # Only our own just-created directory is removed: `mkdir` is what
-                # granted us this name, so no concurrent holder can exist.
-                rm -f -- "$candidate/pid" 2>/dev/null || true
-                rmdir -- "$candidate" 2>/dev/null || true
+                # Only our own just-created directory is removed, and only if it
+                # is still the one we created and nobody has published a pid into
+                # it.  The comment here used to claim "`mkdir` is what granted us
+                # this name, so no concurrent holder can exist" -- false: a run
+                # stopped between mkdir and the write is reclaimed as a stale
+                # EMPTY lock, and the reclaimer's directory then IS a holder's
+                # (review 2026-12-06).  Deleting its pid would be the very
+                # overwrite this guard exists to prevent.
+                if [ ! -e "$candidate/pid" ] && [ ! -L "$candidate/pid" ] &&
+                    [ "$(temporary_file_identity "$candidate" 2>/dev/null)" = "${candidate_identity:-}" ]; then
+                    rmdir -- "$candidate" 2>/dev/null || true
+                fi
                 attempt=$((attempt + 1))
                 [ "$attempt" -lt "$lock_acquire_attempts" ] ||
                     fail "cannot initialize AgentQ operation lock: $candidate"
@@ -4891,6 +4940,8 @@ acquire_request_lock() {
     local lock_identity=''
     local request_lock_holder
     local request_lock_message
+    local candidate_identity=''
+
 
     case "$candidate" in
         */*)
@@ -4909,16 +4960,25 @@ acquire_request_lock() {
         [ ! -L "$candidate_parent" ] || fail "invalid AgentQ request lock parent path: $candidate_parent"
         [ ! -L "$candidate" ] || fail "invalid AgentQ request lock path: $candidate"
         if mkdir -- "$candidate" 2>/dev/null; then
-            if ! write_lock_metadata "$candidate/pid"; then
+            if ! candidate_identity=$(temporary_file_identity "$candidate") ||
+                ! write_lock_metadata "$candidate/pid" "$candidate_identity"; then
                 # Give the directory back before retrying.  Leaving it made the
                 # next `mkdir` fail for a reason unrelated to contention, and the
                 # leftover then had to age past the stale-lock grace before
                 # anyone could reclaim it -- so one failed initialisation cost the
                 # whole retry budget AND blocked the next command for seconds.
-                # Only our own just-created directory is removed: `mkdir` is what
-                # granted us this name, so no concurrent holder can exist.
-                rm -f -- "$candidate/pid" 2>/dev/null || true
-                rmdir -- "$candidate" 2>/dev/null || true
+                # Only our own just-created directory is removed, and only if it
+                # is still the one we created and nobody has published a pid into
+                # it.  The comment here used to claim "`mkdir` is what granted us
+                # this name, so no concurrent holder can exist" -- false: a run
+                # stopped between mkdir and the write is reclaimed as a stale
+                # EMPTY lock, and the reclaimer's directory then IS a holder's
+                # (review 2026-12-06).  Deleting its pid would be the very
+                # overwrite this guard exists to prevent.
+                if [ ! -e "$candidate/pid" ] && [ ! -L "$candidate/pid" ] &&
+                    [ "$(temporary_file_identity "$candidate" 2>/dev/null)" = "${candidate_identity:-}" ]; then
+                    rmdir -- "$candidate" 2>/dev/null || true
+                fi
                 attempt=$((attempt + 1))
                 [ "$attempt" -lt "$lock_acquire_attempts" ] ||
                     fail "cannot initialize AgentQ request lock: $candidate"

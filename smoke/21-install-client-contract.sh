@@ -105,6 +105,18 @@ if [ "$help_status" -ne 0 ]; then
 elif ! grep -qF 'Usage: install-client.sh' "$work/out"; then
     printf 'install-client --help: usage text not on stdout\n' >&2
     failures=$((failures + 1))
+elif [ -s "$work/err" ]; then
+    # The help body is a heredoc, and an UNQUOTED one runs whatever backticks it
+    # contains: `--help` used to execute `--bin-dir ""`, print
+    # "--bin-dir: command not found" to stderr and drop the phrase from its own
+    # text.  Asserting exit 0 and one substring missed all of that (review
+    # 2026-12-06), so: no stderr at all, and the backticked phrase must survive
+    # verbatim.
+    printf 'install-client --help: wrote to stderr: %s\n' "$(head -1 "$work/err")" >&2
+    failures=$((failures + 1))
+elif ! grep -qF 'the same as `--bin-dir ""`' "$work/out"; then
+    printf 'install-client --help: a backticked phrase in the usage body was rewritten\n' >&2
+    failures=$((failures + 1))
 fi
 # -h is an alias for --help.
 cases=$((cases + 1))

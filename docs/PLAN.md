@@ -1724,3 +1724,59 @@ creation time` / `... observed task creation time`）。现在是一处：
 - **npm 包从未发布过**：本轮只做到「能打包、门禁能拦、`npx` 本地路径实测可用」。`npm publish` 需要账号与凭据，**未执行**；`agentq-skill` 这个包名在 registry 上当前 404（看起来可用），但**404 不保证可注册**；provenance 需要公开仓库 + OIDC，本会话到 github 不通，**未验证**。
 - **格式化只覆盖「客观错误」三类字节**：缩进风格、`case` 分隔符空格、`$( )` 单行与否都没动，因为那些要么被工具要求重排部署资产、要么是刻意形状。`smoke/` 与文档的 Markdown 也没有跑任何格式化器。
 - **两个未合并的分支仍在**（`worktree-agent-ac6dc963db10520d7`、`MisonL/aq-r6-codex`，各 237/243 个独有提交）。worktree 已全部清掉（`git worktree list` 只剩主检出），分支**保留**：它们相对 main 的 `git diff --diff-filter=A` 是 0 个文件（不提供 main 没有的文件），但删分支是删历史的动作，用户没点名，本轮不做。
+
+## 第二十轮（2026-12-06）：0.1.74 之后的多路评审与分诊
+
+六路独立评审（4 只读 subagent + 2 Orca worker，其中 Codex 渠道本轮工作正常）。
+**已修**（全部在 `skill/`，随 0.1.75 发布）：
+
+1. **服务端与安装器同源的锁竞态**（P1）。0.1.74 只修了安装器那一份；服务端的
+   `acquire_operation_lock` / `acquire_request_lock` 仍是 `mkdir` → `write_lock_metadata`
+   → `install_temporary_file`（`mv -f` 覆盖）。已用真实前导码实测：对一个「别的活进程
+   已发布 pid」的锁目录调 `write_lock_metadata`，返回 0 且 pid 被换成本进程。
+   请求锁同形 ⇒ 同一 request id 可能重复入队。修法照搬 0.1.74：`mkdir` 后记录目录
+   `dev:inode`，发布前校验身份且**目标必须不存在**；失败分支的清理也改为「仅当目录身份
+   仍是我建的、且没有 pid 文件」才 `rmdir`（原注释「`mkdir` 把它给了我们，所以不可能有
+   并发持有者」是这条窗口内的错误前提）。
+2. **服务端 `kill -0` 的 EPERM 当成死亡**（P2）。同 0.1.74 的安装器修法：`ps -p` 可见即活、
+   `ps` 退 1 才是死、`ps` 答不上来算不确定（保留锁）。实测三支。
+3. **安装器陈旧锁回收是「读后删」**（P1，评审用确定性调度桩复现出 R2 返回 0 而 R1 的活锁
+   被删）。改为 `mv` 整目录改名旁置 → 在**独占**的副本上复核 → 活锁原样放回、死锁才删。
+   实测四支：陈旧删、活锁放回、目录外有别的文件放回、无身份参数拒绝。
+4. `reclaim_stale_wrapper_backups` 的 `find | wc | tr` 把 `find` 的失败吞掉（计数为 0 就
+   return 0，跳过它自己声称的保护分支）。改 `find -print -quit`，无管道、保状态。实测
+   `chmod 000` 目录：改前 rc=0 跳过守卫，改后 rc=2。
+5. `previous_root_moved=true` 原先晚于备份身份记录：身份捕获失败即中止时回滚不知道 root
+   已移走。改为移动成功立刻置位。
+6. 身份捕获失败的新 `fail` 会留下空锁目录（评审 P3-5）。改为先 `remove_uninitialized_maintenance_lock`。
+
+**未修，按级记录**：
+
+- **P1 客户端定向 TERM 被探针推迟**。`probe_output=$(probe_remote_unix …)` 在命令替换里跑，
+  bash 3.2 与 dash 都要等替换返回才执行父 shell 的 trap：桩 ssh `sleep 30`，1s 后定向
+  `kill -TERM <客户端 pid>` → **rc=130 但耗时 31s**。我第一版改法（在子 shell 帧里装同样的
+  trap）**实测无效并已撤回**：`kill -TERM <pid>` 只发给父 shell，子 shell 收不到信号。
+  真正的修法是把探针改成「主帧后台任务 + `wait`」，并把该任务 pid 记进 `cleanup_ssh_runtime`
+  会杀的名字（子帧自己的 trap 再去杀 ssh）。属于客户端主链路重构，本轮不做。
+  `agentq` 的 `run_platform_probe` 同形，且它的 ssh 是**前台**调用，还要先把 ssh 后台化。
+- **P1 `PATH` 里不可 exec 的 ssh**：POSIX 退 127 且 stderr 全空，Windows 退 2 带一行说明。
+  `refuse_unlaunchable_ssh_binary` 只对显式 `AGENTQ_SSH` 做 `-V` 复核。修法是把同样的复核
+  挂到 126/127 的失败路径上并翻成 2。
+- **P2 服务端 `remove` 不收敛「任务已消失」**：对已 removed 的任务退 2/`protocol_error`
+  且**不归档** accepted 记录；Pueue 复用该 id 后，下一个无关任务的 `wait`/`logs`/`status --task`
+  全部答 6，唯一解法是有人记得去 `lookup` 旧 request id。实测链条完整。
+- **P2 `pueue add` 失败把 request id 永久烧掉**：记录停在 `adding`，客户端退 1（可重试语义），
+  重试得 4，`remove`/`cancel` 又退 2。
+- **P2 PS 事务目录没有身份守卫**、**PS 陈旧锁回收同形**：本机无 Windows/5.1，**未核**，
+  不在没证据时改 PS 的删除逻辑。
+- **P2 退出码表覆盖不全**：远端/SSH 状态是原样透传（实测 7/126/143/254 都是常规产物），
+  127 在 `agentq` 上还有「远端命令不存在」这个第二产出者，130 实为 POSIX 专属，
+  42-45 的准确语义是「远端 launcher 探针状态，可识别形态折成 2」。属文档修正。
+- **P3**：`request_tombstone_retention_days=30` 与 `-mtime +30` 差一档（实测 31–32 天）；
+  `lookup` 的「只有 tombstone」分支不清理 marker（CLAUDE.md 那句对这条不成立）；
+  `logs` 的 pueue-log 失败退 1 且无 `reason=`；`task_identity_is_unambiguous` 有两条相邻
+  重复守卫；`sshp.ps1` 在 pwsh-on-Unix 下 TERM 留 3 个临时文件；unix 客户端信号后
+  清理跑两遍并打 3 条 `refusing to remove`。
+
+复评说明：安装器与服务的锁改动由本轮 r174-inst / r174-server 两路独立覆盖过改动前的形态，
+改后的四支/三支实测由本人完成；PS 与真机仍按「未核」处理。
