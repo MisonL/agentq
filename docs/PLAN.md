@@ -1780,3 +1780,17 @@ creation time` / `... observed task creation time`）。现在是一处：
 
 复评说明：安装器与服务的锁改动由本轮 r174-inst / r174-server 两路独立覆盖过改动前的形态，
 改后的四支/三支实测由本人完成；PS 与真机仍按「未核」处理。
+
+### 第二十轮的收尾补记（Codex worker 未交付，两个静态候选自核）
+
+该 worker 两次被渠道打断（先 `ended its turn without worker_done`，再 `service is busy`），
+最终只交了「未完成 + 两个代码推断」。两条我都自己核过：
+
+- **`agentq-server` 的 `log_window_size_bytes`（699-701）：`tail … | wc -c` 把 `tail` 的失败折成 0**。
+  管道状态是 `wc` 的 0，所以 `|| window_size=0` 是死代码——但这只影响字节上限这道**保护**：
+  读不出日志时上限被跳过，命令继续走 `pueue log`，由它自己报错。属 P3，不构成静默成功，本轮不改。
+- **`sshp` 的 `cleanup_ssh_runtime` 里 `remove_runtime_directory … || true`（355-357）吞掉清理失败**：
+  这是**刻意的**，trap 处的注释写明「cleanup 失败不得改写退出码，130 必须是权威」。留下私有目录
+  是已知取舍，不是缺陷。
+
+结论：这一路没有新发现，本轮的实质结论仍来自交付的四路只读评审与 Claude worker。
