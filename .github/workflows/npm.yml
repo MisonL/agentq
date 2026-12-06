@@ -115,6 +115,12 @@ jobs:
           echo "tag $GITHUB_REF_NAME is an annotated tag"
 
       - name: Run the same gate release.yml runs
+        # Only on a tag push.  `workflow_dispatch` (the manual pack + dry-run
+        # path this workflow is meant to offer) resolves GITHUB_REF_NAME to a
+        # BRANCH name, and the gate answers `N of 9 record(s) disagree with tag
+        # main` -- so the manual path could never run (measured by review
+        # 2026-12-06).
+        if: github.event_name == 'push'
         # npm and release are both triggered by the same tag but run
         # independently, so a green npm workflow said nothing about the
         # changelog index or the seven other version records -- measured by a

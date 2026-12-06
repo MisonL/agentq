@@ -834,3 +834,23 @@ daemon 时会走 `launchctl kickstart gui/<uid>/com.agentq.pueued`——那是�
 **检查自身**：`smoke/11` 新增 `stage-once` 组（+6 例，51 → 57，摘要 `stage-once=asserted`）——按锚点从资产抽出**真实的** `prepare_service_stage`，逐平台臂驱动，断言 staging 文件每臂恰好创建一次、且父目录里只剩函数返回的那一个；红证是把 0.1.41 的重复创建行原位还原（四条例全红并点名两个残留路径）。覆盖表 `11` 行首已同步。
 
 **真机验收（用户当轮点名的两台测试机；地址不入库）**：Linux 服务端与 Windows 客户端各从 0.1.30 升到 0.1.42，跨主机 `status/submit/wait/logs/lookup/remove` 全通、日志正文逐字回读。**它证明了什么**：0.1.42 的安装器在一台真实 Linux 上成功执行（pueue/pueued 走既有二进制复用、哈希与 pin 相符、未联网）、升级后队列 261 个任务原样保留、成功安装后 `~/.agentq.*stage.*` 零残留（即本轮缺陷在真实安装路径上不再复现）；Windows 客户端安装器在真实 Windows 10 + PS 5.1 上成功、`-Check` 判 match、`--version` 报 0.1.42。**它不证明什么**：① 13 台**生产**主机一台未碰，生产凭证/生产队列/跨主机并发与真实运维中断仍无证据；② 那台 Windows 是**客户端**主机，Windows **服务端**安装路径本轮仍无真机证据；③ GBK 主机、.NET 4.5.2 宿主、原生 Windows 上的 WinGet/reparse、本地化 ACL、`AGENTQ_PLATFORM_CACHE_DIR` 路径转换**仍未验证**（Windows 那台是 zh-CN 但本轮没有触发 GBK 解码路径的用例）；④ 安装器成功路径的**失败注入**（中断、下载失败）仍未在真机上演练。
+
+### 2026-12-06 按 0.1.75 实测重算的用例计数
+
+上表里各检查的用例数是各自加入时记下的，未随用例增多同步；下面这份是 0.1.75 全量跑的
+摘要原值（`run-tests.sh` 一次跑完的 `ok` 行），**不改写上面的历史条目**，只作为当前基线：
+
+| 检查 | 上表写的 | 0.1.75 实测 |
+| --- | ---: | ---: |
+| `05-client-contract` | 121 | **125**（`env=40 cred=6 global=6 host=24 exec=5`） |
+| `10-installer-invariants` | 14 rules | **16 rules** |
+| `12-ps-client-contract` | 228 | **229** |
+| `13-ps-installer-contract` | 8 | **9** |
+| `19-sshp-contract` | 1,589 行 / 157 例 | **1,655 行 / 158 例** |
+| `21-install-client-contract` | 356 行 | **372 行 / 20 例** |
+| `26-record-read-paths` | 142 | **162** |
+| `30-sandbox-daemon-reaper` | 23 | **24** |
+| `33-skill-copier` | 16 | **21**（无 `.git` 的检出里 20） |
+| `35-client-differential` | 109 | **119** |
+
+（`27-record-write-paths` 182、`18` 39、`20` 47、`24` 26、`28` 11、`32` 34 与上表一致。）

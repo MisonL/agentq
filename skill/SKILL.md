@@ -1,7 +1,7 @@
 ---
 name: agentq
 description: 将任意授权命令提交到已配置的远程主机并持久化跟踪进度、日志、结果、失败或取消。用户要求远程执行、后台执行、SSH 断线后继续、获取目标机任务进度或结果时使用；用户需要人类交互 SSH 会话保活和重连时使用随 Skill 提供的 sshp。本地调用端覆盖 Windows CMD、PowerShell、Git Bash 与 POSIX sh、bash、zsh；目标机支持 Windows、WSL、Linux、macOS；不在目标机运行 Codex。
-version: 0.1.75
+version: 0.1.76
 ---
 
 # AgentQ Remote Queue
@@ -45,7 +45,7 @@ agentq [--host <ssh-host>] doctor [--full]
 agentq --version
 ```
 
-`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.75`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
+`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.76`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
 
 ## 退出码
 
@@ -58,10 +58,10 @@ agentq --version
 | `4` | `ambiguous`、`removing`、`cancellation_pending`：服务端无法安全判断 | 否，**必须停止**，不得自动重试 |
 | `5` | 已移除（`removed`）；tombstone 保留期内可重复读到 | 否 |
 | `6` | 无法给出可信答案：`unavailable`（`wait` 的终态不可确认、**预算耗尽**；`logs` 的身份歧义或日志不可用；`status --task` 的身份歧义；**`lookup`/`remove` 遇到「记录绑定不上当前可见任务」——0.1.61 起统一为 6，此前误报 `2`**） | 否 |
-| `42-45` / `124` | Windows launcher / 平台探测超时 | 否 |
+| `42-45` / `124` | **远端** Windows launcher 探针的状态码 / 平台探测超时。带识别 token 的形态由客户端折成 `2` 并给出说明，只有远端裸状态才原样透传；`124` 由客户端本地产生 | 否 |
 | `255` | **ssh 传输故障**（连不上、认证失败、被 ssh 自己拒绝）。这是**唯一可重试**的一类：用**同一 request ID** `lookup` 对账，绝不换新 ID 重提同一命令 | 否 |
-| `127` | `sshp` 在**目标机**上缺一个多路复用器（`tmux` / `screen` / `zellij`，三者有其一即可；实测该分支退 127）。**`agentq` 客户端自己缺 `iconv` / `base64` 时退的是 `2`**（受控消息，不是原始 shell 报错）——本条此前把它也算作 127，与实现不符 | 否，按消息装齐对应一侧的命令后重跑 |
-| `130` | 被信号终止（`HUP`/`INT`/`TERM`），客户端已清理自己的临时文件。任务**可能仍在跑** | 否，用 `status`/`wait` 重新确认 |
+| `127` |  `sshp` 在**目标机**上缺一个多路复用器（`tmux` / `screen` / `zellij`，三者有其一即可；实测该分支退 127）。**`agentq` 客户端自己缺 `iconv` / `base64` 时退的是 `2`**（受控消息，不是原始 shell 报错）——本条此前把它也算作 127，与实现不符 | 否，按消息装齐对应一侧的命令后重跑。**`agentq` 的第二个产出者**：远端 `agentq` 不在（`command not found`）时同样退 127——据 127 判断「缺复用器」前先看是谁在退 |
+| `130` | 被信号终止（`HUP`/`INT`/`TERM`），客户端已清理自己的临时文件。任务**可能仍在跑**。**只有 POSIX 客户端产生它**：Windows 的 PowerShell 客户端在同样情形下退 `143`（实测 pwsh-on-Unix），原生 Windows 的终止码形态未核 | 否，用 `status`/`wait` 重新确认 |
 
 **`5` 和 `6` 都不是任务完成。** 退出码 `2` 的四类 `reason`（`protocol_error`、`lock_contention`、
 `task_not_running`、`deployment_state`）、每种的处置方式，以及每个命令的 JSON 形状，见
