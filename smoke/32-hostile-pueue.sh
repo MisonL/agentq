@@ -173,6 +173,22 @@ if [ "$subcommand" = status ] && [ "$hostile" = not-json ]; then
     exit 0
 fi
 
+# `gone`: the REAL daemon answered, and the task the case asked about is not in
+# its answer.  Pueue itself never forgets a queued task, so the snapshot is
+# rewritten instead of invented -- every field other than the removed task is
+# still Pueue's own output.
+if [ "$subcommand" = status ] && [ "$hostile" = gone ]; then
+    hidden=$(cat "$control/gone.label" 2>/dev/null || printf '')
+    if [ -n "$hidden" ]; then
+        "$real" "$@" | jq --arg label "$hidden" \
+            'del(.tasks[] | select(.label == $label))' || exit 1
+    else
+        hidden_id=$(cat "$control/gone.id" 2>/dev/null || printf '0')
+        "$real" "$@" | jq --argjson id "$hidden_id" 'del(.tasks[] | select(.id == $id))' || exit 1
+    fi
+    exit 0
+fi
+
 target=$(cat "$control/status.target" 2>/dev/null || printf '0')
 if [ "$subcommand" = status ] && [ "$target" -gt 0 ]; then
     count=$(cat "$control/status.count" 2>/dev/null || printf '0')
@@ -527,6 +543,76 @@ expect_fail wait-bad-created "$server" 'cannot inspect Pueue while reading Agent
 expect_fail logs-bad-created "$server" 'cannot inspect Pueue while reading AgentQ task' logs 1
 expect_fail status-bad-created "$server" 'cannot inspect Pueue while reading AgentQ task' status --task 1
 printf 'none\n' > "$control/hostile"
+
+# ---------------------------------------------------------------------------
+# 5a-bis. `remove` on a task Pueue no longer knows.
+#
+# The record named a real task, and the id is what the caller asked about; only
+# the queue's answer changed.  Used to be exit 2/protocol_error with the accepted
+# record LEFT IN PLACE -- which poisons the numeric id for everyone else: once
+# Pueue reuses it, the live record's instance binding stops matching and
+# wait/logs/status --task all answer 6 until somebody calls lookup with the OLD
+# request id.  Removal's goal is "the task is gone and the request is finished",
+# and the task IS gone, so the answer must converge.
+#
+# The snapshot is rewritten by the wrapper from the REAL one (see its `gone`
+# mode): only the requested task is deleted, so this is not an invented
+# transport.
+# ---------------------------------------------------------------------------
+cases=$((cases + 1))
+printf 'none\n' > "$control/hostile"
+gone_label='smoke-gone'
+gone_request='smoke-gone-request-0001'
+gone_submit_status=0
+gone_submit=$("$server" submit --workdir "$workdir" --label "$gone_label" \
+    --request-id "$gone_request" -- sleep 30 2>"$work/gone-submit.err") || gone_submit_status=$?
+if [ "$gone_submit_status" -ne 0 ]; then
+    note "remove-on-vanished: submit failed ($gone_submit_status): $(head -1 "$work/gone-submit.err")"
+    failures=$((failures + 1))
+else
+    gone_task=$(jq -er '.task_id' <<<"$gone_submit")
+    printf '%s\n' "$gone_task" > "$control/gone.id"
+    printf 'gone\n' > "$control/hostile"
+
+    gone_remove_status=0
+    gone_remove=$("$server" remove "$gone_task" 2>"$work/gone-remove.err") || gone_remove_status=$?
+    if [ "$gone_remove_status" -ne 0 ]; then
+        note "remove-on-vanished: remove exited $gone_remove_status for a task Pueue no longer knows, expected 0 converged: $(head -1 "$work/gone-remove.err")"
+        failures=$((failures + 1))
+    else
+        if ! jq -e '.removed == true and .recovered == true' <<<"$gone_remove" >/dev/null 2>&1; then
+            note "remove-on-vanished: remove answered $gone_remove instead of a converged removal"
+            failures=$((failures + 1))
+        fi
+    fi
+
+    # The request must now be an ARCHIVED tombstone, not a live record.
+    gone_lookup_status=0
+    "$server" lookup "$gone_request" >/dev/null 2>"$work/gone-lookup.err" || gone_lookup_status=$?
+    if [ "$gone_lookup_status" -ne 5 ]; then
+        note "remove-on-vanished: lookup on the request answered $gone_lookup_status, expected 5 (removed): $(head -1 "$work/gone-lookup.err") tombstone=$(cat "$home/data/agentq-requests/.tombstones/$gone_request.json" 2>/dev/null | head -c 220)"
+        failures=$((failures + 1))
+    fi
+
+    # Repeating it must be an ordinary "unknown id", not a second convergence.
+    gone_again_status=0
+    "$server" remove "$gone_task" >/dev/null 2>"$work/gone-again.err" || gone_again_status=$?
+    if [ "$gone_again_status" -ne 2 ]; then
+        note "remove-on-vanished: a second remove answered $gone_again_status, expected 2/unknown"
+        failures=$((failures + 1))
+    fi
+
+    # The poisoning assertion: with the record archived, a reader must say
+    # "unknown id" (2) rather than "cannot give a trustworthy answer" (6).
+    gone_wait_status=0
+    "$server" wait "$gone_task" >/dev/null 2>"$work/gone-wait.err" || gone_wait_status=$?
+    if [ "$gone_wait_status" -ne 5 ]; then
+        note "remove-on-vanished: wait on the archived id answered $gone_wait_status, expected 5 (removed) -- 6 here is the record poisoning the id: $(head -1 "$work/gone-wait.err")"
+        failures=$((failures + 1))
+    fi
+
+    printf 'none\n' > "$control/hostile"
+fi
 
 # ---------------------------------------------------------------------------
 # 5b. A marker or a member of the request-record set whose FILENAME is not a

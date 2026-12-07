@@ -1819,3 +1819,29 @@ creation time` / `... observed task creation time`）。现在是一处：
   launch-failure 判定拿到 1、错报成远端问题。三处都按「状态与输出分开取」重写。
 
 **红证**：`smoke/28` 新增用例在旧实现上跑出 `took 30s to act on`，改后 1 秒、无残留。
+
+### 2026-12-07 收口：`remove` 遇到「Pueue 不认识的任务」（P2，已修）
+
+**症状**：`remove <id>` 在 Pueue 已不认识该 id 时退 `2/protocol_error`，并把 accepted 记录留在原地。
+记录不会自己消失，等 Pueue 把这个数字 id 复用给别的任务，读路径的实例绑定就对不上，
+`wait`/`logs`/`status --task` 一起答 `6`——**别人的**任务被当成不可信，直到有人用旧 request id
+调 `lookup` 才收敛。
+
+**判据**：删除的目标是「任务不在了、请求结束了」，而任务确实不在了；拒绝只是保住了记录，
+并没有保住任何东西。
+
+**修法**：`compact_task` 返回 4 时走 `reconcile_vanished_task_removal`——按 task_id 找唯一活记录，
+标 removed 并写成 tombstone，回 `{"removed":true,"recovered":true}`。三条边界：
+- 多条活记录同指一个 id → 仍是歧义，退 `6`（不猜是谁的）；
+- 记录没有 `task_created_at` → 退 `6`。tombstone 靠这个值绑定实例，空值写进去会让
+  `lookup`/`wait` 永远读到「invalid AgentQ request tombstone」（这条是实测踩到的，见下）；
+- 已经有 tombstone 的重复调用 → 走原有 `unknown AgentQ task id`，退 `2`，不重复写。
+
+**两个实测踩到的坑**：
+1. 先写成「成功分支才读输出」，标记是**带非零退出码**打印的——`--check` 于是答 42 而不是 127；
+2. `task_created_at` 是**字符串**（`2026-12-07T10:46:30.981114+08:00`），我曾用 `tonumber` 强转，
+   强转失败后 `--argjson` 拿到空值，落盘成 `"task_created_at":null`，随后每次 `lookup` 都报
+   `invalid AgentQ request tombstone`。`set_request_state` 收的是 JSON，所以要回写成 JSON 字符串。
+
+**红证**：`smoke/32` 的 `remove-on-vanished` 用例在旧实现上报
+`remove exited 2 ... agentq-server: unknown AgentQ task id: 1`，新实现 0 + `lookup` 5 + 二次 remove 2。

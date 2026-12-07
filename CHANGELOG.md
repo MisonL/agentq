@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.78](https://github.com/MisonL/agentq/releases/tag/v0.1.78)**（2026-12-07）— `remove` 对「Pueue 已不认识的任务」不再退 2 并留下记录，改为收敛成已移除，避免记录毒化复用的数字 id。
 - **[v0.1.77](https://github.com/MisonL/agentq/releases/tag/v0.1.77)**（2026-12-07）— `sshp` 的探针移出命令替换：`kill -TERM` 从 31 秒后才生效变成立即生效。
 - **[v0.1.76](https://github.com/MisonL/agentq/releases/tag/v0.1.76)**（2026-12-06）— `npm` 的 manual dispatch 被自己的版本门禁挡住、README 里两处过期版本号、两份退出码表把「透传码」与「客户端产出的码」混为一谈；另附 0.1.75 的实测计数。
 - **[v0.1.75](https://github.com/MisonL/agentq/releases/tag/v0.1.75)**（2026-12-06）— 服务端补上 0.1.74 只装在安装器里的两道锁守卫（发布不得覆盖已有 pid、`kill -0` 的 EPERM 不是死亡），并把陈旧锁回收改成原子改名旁置。
@@ -104,6 +105,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-07  **`remove` 对已消失的任务收敛，不再留下毒化 id 的记录**。`raw_compact_task` 返回 4（Pueue 不认识这个 id）时，服务端原先退 `2/protocol_error` 并把 accepted 记录留在原地；记录一直挂在这个数字 id 上，等 Pueue 复用它给别的任务，实例绑定就对不上，`wait`/`logs`/`status --task` 会一起答 `6`，直到有人用**旧** request id 调 `lookup` 才被清掉。现在按读路径同样的方式收敛：找唯一一条 task_id 相同的活记录、标成 removed、写成 tombstone，回 `{"removed":true,"recovered":true}`；多条活记录同指一个 id 仍按歧义退 `6`，记录缺 `task_created_at` 也退 `6`（tombstone 没有实例绑定就不可读）。`smoke/32` 新增用例：用真实 pueue 的快照、只删掉被问的那个任务，实测旧实现 `remove exit=2 unknown AgentQ task id`，新实现 0 + `lookup` 5 + 再次 remove 2。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/32` 35 例（+1）、`smoke/03` 全通、`smoke/26` 162、`smoke/27` 182
 
 2026-12-07  **`sshp` 的探针不再吞掉信号**。探针原先跑在 `probe_output=$(probe_remote_unix …)` 里，命令替换是子 shell，bash 3.2 与 dash 都要等它返回才执行父 shell 的 trap：桩 ssh `sleep 30` 时，1 秒后定向 `kill -TERM <客户端 pid>` 要**31 秒**才退 130——supervisor 按 pid 停服务时就是这个形状。改为「主帧后台任务 + `wait`」（`wait` 可被信号打断），后台帧自己装同一个 trap 负责杀掉它启动的 ssh，`cleanup_ssh_runtime` 先收割该任务；异步任务默认接 `/dev/null` 的 stdin 用 fd 9 显式转交（`smoke/19` 钉住 ssh 子进程不能拿到空 stdin）。`smoke/28` 新增用例：探针在飞时发 TERM，必须 5 秒内退 130 且不留 ssh——对旧实现实测 30 秒、红。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/19` 158 例、`smoke/28` 12 例

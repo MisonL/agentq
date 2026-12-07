@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.77'
+agentq_version='0.1.78'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -8256,6 +8256,89 @@ remove_tasks_by_label() {
     return 0
 }
 
+reconcile_vanished_task_removal() {
+    # `remove` on a task Pueue no longer knows (raw_compact_task rc=4) used to
+    # fail 2/protocol_error and leave the accepted record in place.  That record
+    # then poisons the numeric id: when Pueue reuses it for an unrelated task the
+    # instance binding stops matching and wait/logs/status --task all answer 6
+    # until somebody calls lookup with the OLD request id.
+    #
+    # The removal's goal is "this task is gone and its request is finished", and
+    # the task IS gone, so converge the record the way the read paths do instead
+    # of refusing.  A live record can only be converged by its own task id, so
+    # this cannot archive a different instance's request; more than one live
+    # record naming the id is genuinely ambiguous and stays unavailable (6).
+    local task_id=$1
+    local record_path=''
+    local candidate_id=''
+    local candidate=''
+    local candidate_status=0
+    local candidates=0
+    local matched_request_id=''
+    local matched_record=''
+    local matched_state=''
+    local matched_created_at=''
+
+    for record_path in "$request_directory"/*.json; do
+        [ -e "$record_path" ] || [ -L "$record_path" ] || continue
+        candidate_id=$(basename -- "$record_path")
+        candidate_id=${candidate_id%.json}
+        candidate_status=0
+        candidate=$(read_request_record "$candidate_id" 2>/dev/null) || candidate_status=$?
+        [ "$candidate_status" -eq 0 ] ||
+            fail "cannot read the AgentQ request record while reconciling a removal: ${task_id-}"
+        [ -n "$candidate" ] || continue
+        jq -e --argjson task_id "$task_id" '.task_id == $task_id' <<<"$candidate" >/dev/null 2>&1 ||
+            continue
+        candidates=$((candidates + 1))
+        matched_request_id=$candidate_id
+        matched_record=$candidate
+    done
+
+    if [ "$candidates" -eq 0 ]; then
+        fail "unknown AgentQ task id: ${task_id-}"
+    fi
+    if [ "$candidates" -gt 1 ]; then
+        unavailable_task_response "$task_id" \
+            'more than one live AgentQ request record names this task'
+        return $?
+    fi
+
+    matched_state=$(jq -r '.state' <<<"$matched_record") ||
+        fail "cannot read the AgentQ request record state: ${matched_request_id-}"
+    matched_created_at=$(jq -r '.task_created_at' <<<"$matched_record") ||
+        fail "cannot read the AgentQ request task creation time: ${matched_request_id-}"
+    # The tombstone binds a removal to ONE task instance through this value, and
+    # an empty one "would fail request_tombstone_filter and brick lookup/wait"
+    # (the comment on make_request_tombstone).  With Pueue unable to name the
+    # instance, a record without it cannot be converged safely -- say so instead
+    # of writing a tombstone nothing can read.  Measured 2026-12-07: the first
+    # version coerced the value with `tonumber`, the record carries a STRING
+    # (`2026-12-07T10:46:30.981114+08:00`), the coercion failed, and the run
+    # produced {"task_created_at":null,...} -- "invalid AgentQ request
+    # tombstone" on every later lookup.
+    if [ -z "$matched_created_at" ] || [ "$matched_created_at" = null ]; then
+        unavailable_task_response "$task_id" \
+            'the AgentQ request record names no task creation time, so the removal cannot be bound to an instance'
+        return $?
+    fi
+    if [ "$matched_state" != removed ]; then
+        # Same errexit-off guard as mark_request_removing: an empty record must
+        # not reach archive_removed_request.
+        # `set_request_state` takes JSON via --argjson, so the value goes back
+        # out as a JSON string -- the same shape the record already stores.
+        matched_record=$(set_request_state "$matched_record" removed "$task_id" \
+            "$(jq -Rn --arg value "$matched_created_at" '$value')") || {
+            fail "cannot update the AgentQ request record to removed: ${matched_request_id-}"
+        }
+    fi
+    if ! archive_removed_request "$matched_request_id" "$matched_record" >/dev/null; then
+        fail "cannot archive removed AgentQ request while removing task: ${matched_request_id-}"
+    fi
+    removal_recovered_archive=true
+    jq -cn --argjson task_id "$task_id" '{task_id: $task_id, removed: true, recovered: true}'
+}
+
 remove_task() {
     local task_id=$1
     local removable_task
@@ -8267,6 +8350,10 @@ remove_task() {
     ensure_daemon
     removal_recovered_archive=false
     removable_task=$(compact_task "$task_id") || removable_status=$?
+    if [ "$removable_status" -eq 4 ]; then
+        reconcile_vanished_task_removal "$task_id"
+        return $?
+    fi
     report_compact_task_failure "$removable_status" "$task_id"
     if mark_request_removing "$removable_task"; then
         :
