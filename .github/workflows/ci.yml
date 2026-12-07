@@ -3,7 +3,8 @@
 #   linux   - the full suite with a real Pueue runtime (sandbox.sh downloads a
 #             pueue binary and verifies it against the SHA built into the
 #             installer, then starts pueued) and a user-level sshd
-#   macos   - the quick suite, on the only platform that has plutil -lint
+#   macos   - the quick suite plus the checks that only need a POSIX userland,
+#             on the only platform that has plutil -lint and BSD sed/awk/find
 #   windows - the PowerShell client checks under real PowerShell 5.1, not pwsh 7
 #             (AGENTQ_SMOKE_PWSH=powershell.exe); pwsh 7 does not reproduce the
 #             PS 5.1 quoting and `-Command -` behaviours this project has
@@ -223,7 +224,7 @@ jobs:
 
   macos:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -248,6 +249,31 @@ jobs:
           ./run-tests.sh --quick >smoke.log 2>&1 || status=$?
           cat smoke.log
           exit "$status"
+      # The quick suite is 01: syntax, parity, the PowerShell parse.  These four
+      # need nothing but a POSIX userland and deliberately do NOT need a Pueue
+      # runtime, so they run here -- on bash 3.2 with BSD sed/awk/find, which is
+      # where the portability assumptions these checks encode actually break.
+      # 04 is left out on purpose: it needs AGENTQ_SMOKE_HOME and would only
+      # print SKIPPED, which is not coverage.
+      - name: Portability checks (bash 3.2, BSD userland)
+        run: |
+          fail=0
+          # NOT `for check in`: smoke/01 audits the FIRST loop spelled that way
+          # as the windows job's PS list (`for check in ([^;]*); do`), and this
+          # job sits above windows in the file -- naming the variable the same
+          # made 01 read THIS list as the Windows one and report every PS check
+          # as missing (measured 2026-12-07).
+          for smoke_check in 02-error-contract 05-client-contract 19-sshp-contract \
+                      28-client-interrupt 34-markdown-links; do
+            echo "== $smoke_check"
+            # Logs go to RUNNER_TEMP, not the checkout: a stray file in the
+            # tree is something several checks enumerate.
+            ./smoke/$smoke_check.sh >"$RUNNER_TEMP/$smoke_check.log" 2>&1 ||
+                { fail=1; echo "FAIL $smoke_check"; }
+            tail -n 5 "$RUNNER_TEMP/$smoke_check.log"
+          done
+          exit "$fail"
+
       - name: Assert the assets were really checked
         if: always()
         run: |

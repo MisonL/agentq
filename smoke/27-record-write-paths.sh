@@ -951,6 +951,13 @@ printf '%s\n' '{"old":true}' > "$work/data/agentq-requests/.tombstones/.legacy-o
 backdate "$work/data/agentq-requests/.tombstones/.legacy-orphans/_oldrecord.json" $((45 * 86400))
 put_tombstone AQCAN-0000000000002 1002
 backdate "$work/data/agentq-requests/.tombstones/AQCAN-0000000000002.json" $((45 * 86400))
+# The BOUNDARY, which is where the retention actually was wrong: `find -mtime
+# +N` matches an age of N+1 days or more, so `+"$request_tombstone_retention_days"`
+# (30) kept a 30-day-old tombstone for another day.  30.5 days must be pruned;
+# 45-day fixtures cannot tell the two forms apart (measured 2026-12-07: the 45d
+# cases passed on both).
+put_tombstone AQCAN-0000000000003 1003
+backdate "$work/data/agentq-requests/.tombstones/AQCAN-0000000000003.json" $((30 * 86400 + 43200))
 # All these files are at least 45 days old.  The prune marker says "prune now".
 printf '%s\n' '2026-09-01' > "$work/runtime/agentq-request-tombstones-pruned-at"
 # Submit a new request to trigger the full ensure_request_record_layout path.
@@ -966,7 +973,7 @@ fi
 cases=$((cases + 1))
 tombstone_count=$(find "$work/data/agentq-requests/.tombstones" -maxdepth 1 -name '*.json' ! -path '*/.legacy-orphans/*' -not -path '*/.legacy-orphans' | wc -l | tr -d ' ')
 if [ "$tombstone_count" -ne 1 ]; then
-    printf 'write-paths t1: expected 1 tombstone (AQCAN-0000000000002 pruned), got %s\n' "$tombstone_count" >&2
+    printf 'write-paths t1: expected 1 tombstone (AQCAN-2 at 45d and AQCAN-3 at 30.5d pruned), got %s\n' "$tombstone_count" >&2
     failures=$((failures + 1))
 fi
 cases=$((cases + 1))

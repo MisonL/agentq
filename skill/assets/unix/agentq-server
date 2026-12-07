@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.79'
+agentq_version='0.1.80'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -695,10 +695,19 @@ log_window_size_bytes() {
         printf '%s\n' 0
         return 0
     fi
+    # A read failure is NOT "zero bytes".  Both branches folded it to 0, and the
+    # caller's `if <measure> && [ ... ]` then took the false branch and went on
+    # to embed the WHOLE log -- the byte-limit guard skipped precisely when the
+    # log became unreadable (rotated away mid-read, permissions changed).
+    # `set -o pipefail` is on, so the pipeline's status carries tail's failure.
+    window_read_status=0
     if [ "$window_tail" = all ]; then
-        window_size=$({ wc -c < "$window_path"; } 2>/dev/null) || window_size=0
+        window_size=$({ wc -c < "$window_path"; } 2>/dev/null) || window_read_status=$?
     else
-        window_size=$(tail -n "$window_tail" "$window_path" 2>/dev/null | wc -c) || window_size=0
+        window_size=$(tail -n "$window_tail" "$window_path" 2>/dev/null | wc -c) || window_read_status=$?
+    fi
+    if [ "$window_read_status" -ne 0 ]; then
+        return 1
     fi
     window_size=$(printf '%s' "$window_size" | tr -d '[:space:]')
     case "$window_size" in
@@ -4676,7 +4685,11 @@ prune_request_tombstones() {
     # still want, and a recursive `find` would delete them once they are old
     # enough (measured 2026-11-09: a backdated file under
     # `.tombstones/.legacy-orphans/` was selected by the same find).
-    find "$request_tombstone_directory" -maxdepth 1 -type f -name '*.json' -mtime +"$request_tombstone_retention_days" -exec rm -f -- {} + || fail 'failed to prune expired AgentQ request tombstones'
+    # `-mtime +N` matches an age of N+1 days or more (find truncates the age to
+    # whole days and `+` is strict), so `+"$request_tombstone_retention_days"`
+    # kept every tombstone 31 days while the constant promises 30.
+    request_tombstone_expiry_days=$((request_tombstone_retention_days - 1))
+    find "$request_tombstone_directory" -maxdepth 1 -type f -name '*.json' -mtime +"$request_tombstone_expiry_days" -exec rm -f -- {} + || fail 'failed to prune expired AgentQ request tombstones'
     current_epoch=$(date +%s)
     is_positive_integer "$current_epoch" || fail 'cannot determine the current time for AgentQ tombstone pruning'
     write_runtime_marker "$request_tombstone_prune_marker" "$current_epoch"
@@ -5863,11 +5876,6 @@ task_identity_is_unambiguous() {
         cleanup_task_identity_metadata_after_failure || return 1
         return 1
     fi
-    if ! require_runtime_temporary_file "$request_records_file" ||
-        ! require_runtime_temporary_file "$cancellation_markers_file"; then
-        cleanup_task_identity_metadata_after_failure || return 1
-        return 1
-    fi
     if jq -ne --slurpfile requests "$request_records_jq_file" --argjson task "$task" '
         def canonical_integer_string:
             tostring
@@ -6694,8 +6702,14 @@ compact_log() {
     fi
     # Bound the answer BEFORE spending anything on it.  See the constant's note:
     # `--tail` limits lines, not bytes, and the response embeds the window whole.
-    if log_window_bytes=$(log_window_size_bytes "$log_path" "$tail_lines") &&
-        [ "$log_window_bytes" -gt "$agentq_log_window_limit_bytes" ]; then
+    log_window_status=0
+    log_window_bytes=$(log_window_size_bytes "$log_path" "$tail_lines") || log_window_status=$?
+    if [ "$log_window_status" -ne 0 ]; then
+        # Without a measurement the byte budget cannot be applied; continuing
+        # would embed an unbounded log.  Not "the window is 0 bytes".
+        fail "cannot measure the AgentQ task log window: ${task_id-}"
+    fi
+    if [ "$log_window_bytes" -gt "$agentq_log_window_limit_bytes" ]; then
         jq -cn --argjson task_id "$task_id" --argjson limit "$agentq_log_window_limit_bytes" \
             '{task_id: $task_id, state: "unavailable", limit_bytes: $limit}'
         printf '%s: the log window for task %s is %s bytes, over the %s byte limit; retry with a smaller --tail\n' \

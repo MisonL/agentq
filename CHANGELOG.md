@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.80](https://github.com/MisonL/agentq/releases/tag/v0.1.80)**（2026-12-07）— tombstone 保留期按 30 天真的生效；日志窗口读不出来时明确拒绝，不再当成 0 字节放行；CI 的 macOS 作业从 1 个检查扩到 6 个。
 - **[v0.1.79](https://github.com/MisonL/agentq/releases/tag/v0.1.79)**（2026-12-07）— `PATH` 里不可执行的 `ssh` 现在退 `2` 并点名，不再退 126/127 且把责任推给远端。
 - **[v0.1.78](https://github.com/MisonL/agentq/releases/tag/v0.1.78)**（2026-12-07）— `remove` 对「Pueue 已不认识的任务」不再退 2 并留下记录，改为收敛成已移除，避免记录毒化复用的数字 id。
 - **[v0.1.77](https://github.com/MisonL/agentq/releases/tag/v0.1.77)**（2026-12-07）— `sshp` 的探针移出命令替换：`kill -TERM` 从 31 秒后才生效变成立即生效。
@@ -106,6 +107,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-07  **三处收口：保留期、日志窗口预算、macOS CI**。① `prune_request_tombstones` 用 `find -mtime +"$request_tombstone_retention_days"`，而 `-mtime +N` 匹配的是 **N+1 天及以上**，于是写着 30 天的保留期实际留了 31 天（实测：30 天前的文件在 `+30` 下不匹配、在 `+29` 下匹配）。② `log_window_size_bytes` 把 `tail | wc -c` 的失败折叠成 0，调用方 `if <测量> && [ ... ]` 于是走假分支、**跳过字节上界直接内嵌整份日志**——不能测量就不是「0 字节」，现在退 `2` 带 `reason=`。③ CI 的 macOS 作业此前只跑 `smoke/01`，现在加跑不需要运行时、但依赖 POSIX/BSD 行为的 02、05、19、28、34（bash 3.2 + BSD sed/awk/find 是这些断言真正会坏的地方）；超时 20→40 分。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/27` 新增 30.5 天边界（旧实现 `got 2`）、`smoke/02` 70 例、`05` 126、`19` 159、`28` 12、`34` 全通，macOS 逐个跑过
 
 2026-12-07  **`PATH` 里的 `ssh` 起不来时，POSIX 客户端不再把责任推给远端**。`refuse_unlaunchable_ssh_binary` 的开头有一句 `[ -n "$AGENTQ_SSH" ] || return 0`（`sshp` 侧是 `SSHP_SSH`），于是只有显式指定的二进制会被复核；从 `PATH` 解析到的 `ssh` 一旦 exec 失败，`agentq` 退 126/127 且 **stderr 全空**，`sshp` 更糟——退 126 并打印「remote dependency probe failed for both Unix and Windows shells」，把本地缺解释器说成远端缺依赖，而 Windows 双胞胎对同样配置退 `2` 并给消息。现在两个客户端都去掉这道闸门：126/127 时照旧先跑 `-V`，探不通才判「the ssh binary cannot be launched: <path>」并退 `2`；能跑的 `ssh` 即使远端命令退 127 也仍按远端归因（`smoke/19` 两个方向各有用例）。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/05` 126 例（+1）、`smoke/19` 159 例（+1）、`smoke/12` 229 例

@@ -1871,3 +1871,36 @@ creation time` / `... observed task creation time`）。现在是一处：
 
 **红证**：`smoke/05` 新用例在旧实现上 `exit 126 [空 stderr]`，`smoke/19` 新用例
 `exit 126` + 「blamed on the remote host」；修后分别 `2` + 消息、`2` + 消息。
+
+### 2026-12-07 收口：三处 P3（已修）与三条「查完不是缺陷」
+
+**修掉的三条**
+
+1. **tombstone 保留期差一天**。`prune_request_tombstones` 用
+   `find … -mtime +"$request_tombstone_retention_days"`，而 `-mtime +N` 匹配 **N+1 天及以上**
+   （find 把年龄截成整天、`+` 是严格大于）。写 30 天，实际留 31 天。实测：30 天整的文件在
+   `+30` 下**不匹配**、在 `+29` 下匹配；老的 31 天文件两者都匹配。改为按 `retention-1` 传给 find，
+   常量含义不变。
+2. **日志窗口读失败折叠成 0 字节**。`log_window_size_bytes` 两个分支都是 `… || size=0`，
+   调用方的 `if <测量> && [ 超限 ]` 于是取假分支继续往下走——**字节上界被跳过，整份日志照嵌**。
+   `set -o pipefail` 一直在，所以管道的状态本来就带着 `tail` 的失败：现在捕获它、`return 1`，
+   调用方 `fail "cannot measure the AgentQ task log window"` 退 `2` 带 `reason=`。
+3. **重复的相邻守卫**。`task_identity_is_unambiguous` 里同一组
+   `require_runtime_temporary_file` 连续写了两遍，删掉一份（无行为变化）。
+
+**查完不是缺陷的三条（不要重复「修」）**
+
+- **`lookup` 的 tombstone 分支没清 cancellation marker**：不需要清。marker 的清理发生在
+  `archive_removed_request` 里（record 落成 tombstone 的那一刻），而「只剩 tombstone」意味着
+  归档已经跑过；`lookup` 的 `removed` 分支同样不清，两条分支一致。
+- **`logs` 的 `pueue log` 失败退 1 且没有 `reason=`**：`reason=` 是 **exit 2** 的机读契约，
+  exit 1 是「一般失败，可重试」，与表一致；这里确实是队列侧问题，`1` 是正确答案。
+- **`sshp.ps1` 在 pwsh 下 TERM 残留 3 个临时文件**：属于 pwsh-on-Unix 的终止语义，
+  没有 Windows 真机证据，不做「看着对」的改动。
+
+**一条踩到的坑（CI 本身）**：macOS 作业新加的步骤原先写 `for check in …; do`，而
+`smoke/01` 的「check-list pin」用 `re.search(r"for check in ([^;]*); do", text)` 把**第一个**
+这种循环当成**Windows 作业的 PS 清单**。macOS 作业在文件里排在前面，于是 01 立刻把整个
+PS 清单判成「缺失」、把我的五个名字判成「多余」，`smoke/01` 直接红。改成 `for smoke_check in`
+即可——正则只认那个变量名。这条规则本身没问题（它防的是「加了 PS 检查却没进 Windows 循环」），
+值得记住的是：**在 ci.yml 里写 `for check in` 是有代价的**，它是一份被机器审计的清单。
