@@ -360,6 +360,30 @@ for launch_shape in text missing-interpreter crlf-shebang; do
     fi
 done
 
+# Same failure, but with the binary coming from PATH instead of SSHP_SSH -- the
+# configuration a user actually has, and the one the guard used to skip entirely
+# (`[ -n "$SSHP_SSH" ] || return 0`).  Measured 2026-12-07 on the previous build:
+# exit 126 and "remote dependency probe failed for both Unix and Windows shells",
+# i.e. no message about the local binary at all -- while the Windows twin refused
+# the same setup with 2.  POSIX answered with the shell's own failure code and
+# blamed the host.
+mkdir -p "$work/pathbin"
+printf '#!/nonexistent/interpreter\nexec /usr/bin/ssh "$@"\n' > "$work/pathbin/ssh"
+chmod 755 "$work/pathbin/ssh"
+cases=$((cases + 1)); launch_shape_cases=$((launch_shape_cases + 1))
+if env -u SSHP_SSH -u AGENTQ_SSH SSHP_STUB_DIR="$stub_dir" HOME="$home" TMPDIR="$work/tmp" \
+        PATH="$work/pathbin:$work/bin:/usr/bin:/bin" \
+        /bin/sh "$client" --check smoke-host >"$work/out" 2>"$work/err"; then status=0; else status=$?; fi
+if [ "$status" -ne 2 ] || ! grep -qF 'the ssh binary cannot be launched' "$work/err"; then
+    printf 'sshp-contract: a PATH-resolved ssh that cannot exec: expected exit 2 naming the launch failure, got %s [%s]\n' \
+        "$status" "$(head -1 "$work/err")" >&2
+    failures=$((failures + 1))
+fi
+if grep -qF 'remote dependency probe failed' "$work/err"; then
+    printf '%s\n' 'sshp-contract: a PATH-resolved ssh that cannot exec was blamed on the remote host' >&2
+    failures=$((failures + 1))
+fi
+
 # The other direction, and the load-bearing one: a file that DOES run must never
 # be refused, even when the remote command fails with the same 126/127 the shell
 # uses for its own exec failures.  The fixture is a working script that answers
@@ -388,8 +412,8 @@ if grep -qF 'cannot be launched' "$work/err"; then
     printf '%s\n' 'sshp-contract: a working ssh whose remote probe exits 127 was refused as a local launch failure' >&2
     failures=$((failures + 1))
 fi
-if [ "$launch_shape_cases" -lt 4 ]; then
-    printf 'sshp-contract: the launch-shape block ran only %s case(s) (expected 4)\n' \
+if [ "$launch_shape_cases" -lt 5 ]; then
+    printf 'sshp-contract: the launch-shape block ran only %s case(s) (expected 5)\n' \
         "$launch_shape_cases" >&2
     failures=$((failures + 1))
 fi

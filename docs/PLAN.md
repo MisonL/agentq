@@ -1845,3 +1845,29 @@ creation time` / `... observed task creation time`）。现在是一处：
 
 **红证**：`smoke/32` 的 `remove-on-vanished` 用例在旧实现上报
 `remove exited 2 ... agentq-server: unknown AgentQ task id: 1`，新实现 0 + `lookup` 5 + 二次 remove 2。
+
+### 2026-12-07 收口：`PATH` 里的 `ssh` 起不来时归因错到远端（P1，已修）
+
+**症状**：`refuse_unlaunchable_ssh_binary` 开头是 `[ -n "$AGENTQ_SSH" ] || return 0`
+（`sshp` 侧 `SSHP_SSH`）。所以只有**显式**指定的二进制会被 `-V` 复核。从 `PATH` 解析到的 `ssh`
+一旦起不来（缺解释器、权限不对）：
+
+- `agentq` 退 **126/127，stderr 全空**；
+- `sshp` 退 **126** 并打出「remote dependency probe failed for both Unix and Windows shells」
+  ——把本地起不来说成**远端缺依赖**，方向完全是反的；
+- 同一配置的 Windows 双胞胎退 `2` 并给出消息。
+
+**判据**：126/127 是 shell 说的「我执行不了它」，但远端命令也可能真的退 127。二者靠
+`-V`（不建连接）区分：能跑到 `-V` 的 `ssh` 是好的，`-V` 本身 126/127 才是本地起不来。
+
+**修法**：两个客户端都去掉那道闸门，`-V` 探不通才判
+「the ssh binary cannot be launched: <path>」退 `2`；显式指定时保留旧措辞
+（`AGENTQ_SSH cannot be launched` / `SSHP_SSH cannot be launched`）以免动已有断言。
+
+**一次失败的尝试要记下来**：第一版把守卫挂进 `run_ssh_logged` / 探针的每个 127 出口，
+`smoke/19` 立刻 5 红——其中「远端缺包管理器」这类**合法**的 127 被误判成本地起不来，
+因为它们的桩 ssh 对 `-V` 也答 127。正确位置是原有的「两个探针都失败」那一个出口：
+只有那里才意味着连一次远端对话都没建立。
+
+**红证**：`smoke/05` 新用例在旧实现上 `exit 126 [空 stderr]`，`smoke/19` 新用例
+`exit 126` + 「blamed on the remote host」；修后分别 `2` + 消息、`2` + 消息。

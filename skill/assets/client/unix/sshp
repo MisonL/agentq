@@ -112,11 +112,22 @@ refuse_unlaunchable_ssh_binary() {
         126|127) ;;
         *) return 0 ;;
     esac
-    [ -n "${SSHP_SSH:-}" ] || return 0
+    # NOT gated on SSHP_SSH any more.  The gate was written when only an
+    # explicit override could be unlaunchable, but a PATH-resolved `ssh` that
+    # cannot exec is the same configuration with a worse report: POSIX gives the
+    # caller a bare 127 and puts the shell's "not found / permission denied"
+    # line in the diagnostic log, while the Windows twin refuses it with exit 2
+    # and a message (smoke/12).  Re-probing `-V` is what tells the two cases
+    # apart, so it runs regardless of where the binary came from.
     ssh_launch_probe_status=0
     "$ssh_binary" -V </dev/null >/dev/null 2>&1 || ssh_launch_probe_status=$?
     case "$ssh_launch_probe_status" in
-        126|127) fail "SSHP_SSH cannot be launched: $ssh_binary" ;;
+        126|127)
+            if [ -n "${SSHP_SSH:-}" ]; then
+                fail "SSHP_SSH cannot be launched: $ssh_binary"
+            fi
+            fail "the ssh binary cannot be launched: $ssh_binary"
+            ;;
     esac
     return 0
 }

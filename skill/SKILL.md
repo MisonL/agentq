@@ -1,7 +1,7 @@
 ---
 name: agentq
 description: 将任意授权命令提交到已配置的远程主机并持久化跟踪进度、日志、结果、失败或取消。用户要求远程执行、后台执行、SSH 断线后继续、获取目标机任务进度或结果时使用；用户需要人类交互 SSH 会话保活和重连时使用随 Skill 提供的 sshp。本地调用端覆盖 Windows CMD、PowerShell、Git Bash 与 POSIX sh、bash、zsh；目标机支持 Windows、WSL、Linux、macOS；不在目标机运行 Codex。
-version: 0.1.78
+version: 0.1.79
 ---
 
 # AgentQ Remote Queue
@@ -45,7 +45,7 @@ agentq [--host <ssh-host>] doctor [--full]
 agentq --version
 ```
 
-`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.78`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
+`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.79`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
 
 ## 退出码
 

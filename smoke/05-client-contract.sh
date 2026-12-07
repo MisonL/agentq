@@ -904,6 +904,28 @@ for launch_operation in 'status' 'lookup Abcdefghij1234567' 'logs 1' 'wait 1' \
         failures=$((failures + 1))
     fi
 done
+# The same failure with the binary coming from PATH instead of AGENTQ_SSH: the
+# configuration a user actually has.  The guard used to skip it entirely
+# (`[ -n "$AGENTQ_SSH" ] || return 0`), so POSIX answered 126/127 with the remote
+# blamed while the Windows twin refused with 2 and a message.  Measured
+# 2026-12-07: previous build, exit 126 and no line about the local binary.
+mkdir -p "$work/pathbin"
+printf '#!/nonexistent/interpreter\nexec /usr/bin/ssh "$@"\n' > "$work/pathbin/ssh"
+chmod 755 "$work/pathbin/ssh"
+cases=$((cases + 1))
+host_status=0
+env -u AGENTQ_SSH AGENTQ_HOST=smoke-host \
+    AGENTQ_CONFIG="$work/absent-config" AGENTQ_REMOTE_PLATFORM=unix \
+    AGENTQ_OPERATION_RETRY_ATTEMPTS=1 AGENTQ_OPERATION_RETRY_DELAY=1 \
+    AGENTQ_PLATFORM_PROBE_CACHE=off \
+    PATH="$work/pathbin:$PATH" \
+    "$client" status >"$work/out" 2>"$work/err" || host_status=$?
+if [ "$host_status" -ne 2 ] || ! grep -qF 'the ssh binary cannot be launched' "$work/err"; then
+    printf 'client executable [ssh from PATH that cannot exec]: expected exit 2 naming the launch failure, got %s [%s]\n' \
+        "$host_status" "$(head -2 "$work/err" | tr '\n' '|')" >&2
+    failures=$((failures + 1))
+fi
+
 if [ "$launch_operation_cases" -lt 9 ]; then
     printf 'client executable launch shape: only %s operation case(s) ran (expected 9); the enumeration broke\n' \
         "$launch_operation_cases" >&2

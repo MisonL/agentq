@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.79](https://github.com/MisonL/agentq/releases/tag/v0.1.79)**（2026-12-07）— `PATH` 里不可执行的 `ssh` 现在退 `2` 并点名，不再退 126/127 且把责任推给远端。
 - **[v0.1.78](https://github.com/MisonL/agentq/releases/tag/v0.1.78)**（2026-12-07）— `remove` 对「Pueue 已不认识的任务」不再退 2 并留下记录，改为收敛成已移除，避免记录毒化复用的数字 id。
 - **[v0.1.77](https://github.com/MisonL/agentq/releases/tag/v0.1.77)**（2026-12-07）— `sshp` 的探针移出命令替换：`kill -TERM` 从 31 秒后才生效变成立即生效。
 - **[v0.1.76](https://github.com/MisonL/agentq/releases/tag/v0.1.76)**（2026-12-06）— `npm` 的 manual dispatch 被自己的版本门禁挡住、README 里两处过期版本号、两份退出码表把「透传码」与「客户端产出的码」混为一谈；另附 0.1.75 的实测计数。
@@ -105,6 +106,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-07  **`PATH` 里的 `ssh` 起不来时，POSIX 客户端不再把责任推给远端**。`refuse_unlaunchable_ssh_binary` 的开头有一句 `[ -n "$AGENTQ_SSH" ] || return 0`（`sshp` 侧是 `SSHP_SSH`），于是只有显式指定的二进制会被复核；从 `PATH` 解析到的 `ssh` 一旦 exec 失败，`agentq` 退 126/127 且 **stderr 全空**，`sshp` 更糟——退 126 并打印「remote dependency probe failed for both Unix and Windows shells」，把本地缺解释器说成远端缺依赖，而 Windows 双胞胎对同样配置退 `2` 并给消息。现在两个客户端都去掉这道闸门：126/127 时照旧先跑 `-V`，探不通才判「the ssh binary cannot be launched: <path>」并退 `2`；能跑的 `ssh` 即使远端命令退 127 也仍按远端归因（`smoke/19` 两个方向各有用例）。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/05` 126 例（+1）、`smoke/19` 159 例（+1）、`smoke/12` 229 例
 
 2026-12-07  **`remove` 对已消失的任务收敛，不再留下毒化 id 的记录**。`raw_compact_task` 返回 4（Pueue 不认识这个 id）时，服务端原先退 `2/protocol_error` 并把 accepted 记录留在原地；记录一直挂在这个数字 id 上，等 Pueue 复用它给别的任务，实例绑定就对不上，`wait`/`logs`/`status --task` 会一起答 `6`，直到有人用**旧** request id 调 `lookup` 才被清掉。现在按读路径同样的方式收敛：找唯一一条 task_id 相同的活记录、标成 removed、写成 tombstone，回 `{"removed":true,"recovered":true}`；多条活记录同指一个 id 仍按歧义退 `6`，记录缺 `task_created_at` 也退 `6`（tombstone 没有实例绑定就不可读）。`smoke/32` 新增用例：用真实 pueue 的快照、只删掉被问的那个任务，实测旧实现 `remove exit=2 unknown AgentQ task id`，新实现 0 + `lookup` 5 + 再次 remove 2。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/32` 35 例（+1）、`smoke/03` 全通、`smoke/26` 162、`smoke/27` 182

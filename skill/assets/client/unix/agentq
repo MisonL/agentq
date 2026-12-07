@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.78'
+agentq_client_version='0.1.79'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -1881,11 +1881,21 @@ refuse_unlaunchable_ssh_binary() {
         126|127) ;;
         *) return 0 ;;
     esac
-    [ -n "${AGENTQ_SSH:-}" ] || return 0
+    # NOT gated on AGENTQ_SSH any more: a PATH-resolved ssh that cannot exec
+    # fails the same way and deserves the same verdict, and leaving this branch
+    # unprobed made the POSIX client answer 126/127 (and blame the remote host)
+    # where the Windows twin answers 2 with a message.  smoke/19 pins both
+    # directions for `sshp`; the -V probe is what keeps a WORKING ssh whose
+    # remote command exits 127 out of this branch.
     ssh_launch_probe_status=0
     "$ssh_binary" -V </dev/null >/dev/null 2>&1 || ssh_launch_probe_status=$?
     case "$ssh_launch_probe_status" in
-        126|127) fail "AGENTQ_SSH cannot be launched: $ssh_binary" ;;
+        126|127)
+            if [ -n "${AGENTQ_SSH:-}" ]; then
+                fail "AGENTQ_SSH cannot be launched: $ssh_binary"
+            fi
+            fail "the ssh binary cannot be launched: $ssh_binary"
+            ;;
     esac
     return 0
 }
