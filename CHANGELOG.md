@@ -108,6 +108,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-07  **macOS CI 扩检查的收尾**：第一版把 `smoke/19` 也放进了 macOS 作业，它失败了——`19` 的 PowerShell 路由用例会起 `pwsh`，而 pwsh 自己的运行时会把 `.dotnet` 目录丢进该检查的私有 `TMPDIR`，于是检查的「TMPDIR 必须干净」断言（设计上正确）把它报成了泄漏的临时文件。`19` 从 macOS 作业移除，它仍在 linux 与 windows 作业里跑（那里才有真的解释器给它碰上）；macOS 跑 02/05/28/34。
+  |  CI run 2026-12-07（0.1.80）：该作业 02=70 例、05=125、28=12、34=45 link 全通，19 红在 `.dotnet` 残留
+
 2026-12-07  **三处收口：保留期、日志窗口预算、macOS CI**。① `prune_request_tombstones` 用 `find -mtime +"$request_tombstone_retention_days"`，而 `-mtime +N` 匹配的是 **N+1 天及以上**，于是写着 30 天的保留期实际留了 31 天（实测：30 天前的文件在 `+30` 下不匹配、在 `+29` 下匹配）。② `log_window_size_bytes` 把 `tail | wc -c` 的失败折叠成 0，调用方 `if <测量> && [ ... ]` 于是走假分支、**跳过字节上界直接内嵌整份日志**——不能测量就不是「0 字节」，现在退 `2` 带 `reason=`。③ CI 的 macOS 作业此前只跑 `smoke/01`，现在加跑不需要运行时、但依赖 POSIX/BSD 行为的 02、05、19、28、34（bash 3.2 + BSD sed/awk/find 是这些断言真正会坏的地方）；超时 20→40 分。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/27` 新增 30.5 天边界（旧实现 `got 2`）、`smoke/02` 70 例、`05` 126、`19` 159、`28` 12、`34` 全通，macOS 逐个跑过
 
