@@ -339,7 +339,17 @@ write_ssh_diagnostic_metadata() {
 }
 
 cleanup_ssh_runtime() {
-    # The ssh child first: it is backgrounded now, so exiting the shell without
+    # The probe job first, and before its own ssh: a probe runs in a background
+    # subshell so that the MAIN shell can honour a signal while the probe is in
+    # flight (see run_probe_captured).  That subshell installed the same
+    # handler as this one, which kills the ssh child it started -- so signalling
+    # it here is what makes `kill -TERM <client pid>` reach the ssh process too.
+    if [ -n "${sshp_probe_job_pid:-}" ]; then
+        kill "$sshp_probe_job_pid" 2>/dev/null || true
+        wait "$sshp_probe_job_pid" 2>/dev/null || true
+        sshp_probe_job_pid=''
+    fi
+    # The ssh child next: it is backgrounded now, so exiting the shell without
     # this leaves an orphan attached to the terminal.  Killing and reaping here
     # means the same cleanup covers normal exit and every trapped signal.
     if [ -n "${sshp_foreground_ssh_pid:-}" ]; then
@@ -634,6 +644,7 @@ is_bounded_nonnegative_integer "$reconnect_delay" || fail 'SSHP_RECONNECT_DELAY 
 # replace the session's exit code with the cleanup's -- the same accident the
 # signal slot refuses to depend on.
 sshp_foreground_ssh_pid=''
+sshp_probe_job_pid=''
 trap 'cleanup_ssh_runtime || true' EXIT
 trap 'cleanup_ssh_runtime || true; exit 130' HUP INT TERM
 initialize_ssh_runtime
@@ -1348,7 +1359,51 @@ prompt_install() {
     esac
 }
 
+run_probe_captured() {
+    # Run a probe as a BACKGROUND JOB of the main shell and wait for it, instead
+    # of `probe_output=$(probe_remote_unix ...)`.
+    #
+    # Why: a command substitution is a subshell, and both bash 3.2 and dash defer
+    # the PARENT's trap handler until the substitution returns.  So a signal sent
+    # to this client's pid -- what a supervisor or service manager does -- was not
+    # acted on until the probe finished: measured 2026-12-06, a stub ssh sleeping
+    # 30s gave `rc=130` after 31s with the old shape.  `wait` is interruptible, so
+    # the same signal now runs the handler immediately.
+    #
+    # The probe's own frame still needs a handler (installed in probe_remote_unix
+    # and run_windows_remote_command) because the ssh child lives in the JOB, not
+    # here: cleanup signals the job, the job's handler signals ssh.
+    sshp_probe_capture_file=$1
+    shift
+    sshp_probe_job_status=0
+    sshp_probe_job_pid=''
+    # POSIX hands an async job /dev/null as stdin, and the probe's ssh child must
+    # see the stdin its caller had -- smoke/19 pins it: an ssh child with an
+    # EMPTY stdin is a session nobody could type into.  Carry the descriptor over
+    # explicitly; the group keeps the redirection from silencing this shell (an
+    # `exec 2>/dev/null` with only redirections applies to the CURRENT shell,
+    # permanently).
+    if ! { exec 9<&0; } 2>/dev/null; then
+        exec 9</dev/null
+    fi
+    "$@" >"$sshp_probe_capture_file" <&9 &
+    sshp_probe_job_pid=$!
+    exec 9<&-
+    if wait "$sshp_probe_job_pid"; then
+        sshp_probe_job_status=0
+    else
+        sshp_probe_job_status=$?
+    fi
+    sshp_probe_job_pid=''
+    return "$sshp_probe_job_status"
+}
+
 probe_remote_unix() {
+    # This frame may be a background job (run_probe_captured).  The main shell's
+    # handler cannot reach the ssh child started HERE, so install the same body:
+    # it kills that child and exits 130, which ends the job and lets the outer
+    # `wait` return.
+    trap 'cleanup_ssh_runtime || true; exit 130' HUP INT TERM
     run_ssh_logged_bounded "$1" \
         -T \
         -o ConnectTimeout=10 \
@@ -1430,7 +1485,18 @@ prepare_remote() {
         remote_ready=false
         windows_probe_required=false
 
-        if probe_output=$(probe_remote_unix "$probe_diagnostic_file"); then
+        # `$( )` used to capture stdout even when the probe EXITED NON-ZERO, and
+        # the remote side does exactly that: it prints a marker and exits 42/127
+        # (ready / needs-install / unsupported).  Assigning the capture only on
+        # success dropped those markers -- measured 2026-12-07: the missing-
+        # dependency case answered 42 instead of 127 and probed twice.  So take
+        # the status and the output separately, in that order.
+        ssh_probe_status=0
+        run_probe_captured "$ssh_runtime_directory/probe.out" probe_remote_unix "$probe_diagnostic_file" || ssh_probe_status=$?
+        probe_output=''
+        [ ! -s "$ssh_runtime_directory/probe.out" ] ||
+            probe_output=$(cat "$ssh_runtime_directory/probe.out")
+        if [ "$ssh_probe_status" -eq 0 ]; then
             if probe_reports_marker "$probe_output" '^__SSHP_WINDOWS_SHELL__:(MINGW|MSYS|CYGWIN).*$' ||
                 # The Windows twin routes a ready/install-required marker that
                 # names `Windows` to the Windows path even when it arrives on
@@ -1447,7 +1513,7 @@ prepare_remote() {
                 remote_ready=true
             fi
         else
-            unix_probe_status=$?
+            unix_probe_status=$ssh_probe_status
             if [ "$unix_probe_status" -eq 255 ] && ssh_transport_error "$probe_diagnostic_file"; then
                 reconnect_attempts=$((reconnect_attempts + 1))
                 if [ "$check_only" = true ] && [ "$reconnect_attempts" -gt "$check_reconnect_attempts" ]; then
@@ -1504,7 +1570,18 @@ prepare_remote() {
 
         # Use native PowerShell for every Windows target, including Git Bash.
         # This avoids stale SSH-server PATH values after WinGet, Scoop, or Chocolatey installs.
-        if probe_output=$(run_windows_remote_command "$probe_diagnostic_file" false "$windows_probe_script"); then
+        # `$( )` used to capture stdout even when the probe EXITED NON-ZERO, and
+        # the remote side does exactly that: it prints a marker and exits 42/127
+        # (ready / needs-install / unsupported).  Assigning the capture only on
+        # success dropped those markers -- measured 2026-12-07: the missing-
+        # dependency case answered 42 instead of 127 and probed twice.  So take
+        # the status and the output separately, in that order.
+        ssh_probe_status=0
+        run_probe_captured "$ssh_runtime_directory/probe.out" run_windows_remote_command "$probe_diagnostic_file" false "$windows_probe_script" || ssh_probe_status=$?
+        probe_output=''
+        [ ! -s "$ssh_runtime_directory/probe.out" ] ||
+            probe_output=$(cat "$ssh_runtime_directory/probe.out")
+        if [ "$ssh_probe_status" -eq 0 ]; then
             if probe_reports_marker "$probe_output" '^__SSHP_READY__:Windows$'; then
                 remote_platform=windows
                 windows_zellij_path=$(probe_marker_value "$probe_output" '__SSHP_ZELLIJ__:')
@@ -1513,7 +1590,7 @@ prepare_remote() {
             printf '%s\n' "$program: remote dependency probe returned an unexpected Windows response." >&2
             return 2
         else
-            windows_probe_status=$?
+            windows_probe_status=$ssh_probe_status
             if [ "$windows_probe_status" -eq 255 ] && ssh_transport_error "$probe_diagnostic_file"; then
                 reconnect_attempts=$((reconnect_attempts + 1))
                 if [ "$check_only" = true ] && [ "$reconnect_attempts" -gt "$check_reconnect_attempts" ]; then

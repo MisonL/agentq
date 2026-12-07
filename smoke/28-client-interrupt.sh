@@ -488,6 +488,73 @@ if ! grep -q "^trap 'cleanup_client_runtime || true' EXIT$" "$client"; then
     failures=$((failures + 1))
 fi
 
+# --- the sshp PROBE must be interruptible too ------------------------------
+# The probe used to run inside `probe_output=$(probe_remote_unix ...)`.  A
+# command substitution is a subshell, and bash 3.2 defers the PARENT's trap
+# until it returns, so `kill -TERM <client pid>` -- what a supervisor does --
+# was not acted on until the probe finished: measured 2026-12-06, a stub that
+# sleeps 30 gave 130 after 31s.  The probe is now a background job of the main
+# shell and `wait` is interruptible, so the same signal lands at once.  This
+# case pins the LATENCY, not just the code: 5s is far below the stub's 30s.
+cases=$((cases + 1))
+sshp_client="$root/skill/assets/client/unix/sshp"
+cat > "$work/ssh-probe-hang" <<EOF
+#!/bin/sh
+if [ "\$1" = "-V" ]; then
+    printf 'OpenSSH_9.9p2 stub\n'
+    exit 0
+fi
+: > "$work/ssh-probe-invoked"
+printf '%s\n' "\$\$" > "$work/ssh-probe-pid"
+exec sleep 30
+EOF
+chmod 700 "$work/ssh-probe-hang"
+rm -f "$work/ssh-probe-invoked" "$work/ssh-probe-pid"
+probe_term_status=0
+TMPDIR="$client_tmp" SSHP_SSH="$work/ssh-probe-hang" HOME="$work/home" \
+    /bin/sh "$sshp_client" smoke-host >"$work/probe-out" 2>"$work/probe-err" &
+probe_client_pid=$!
+probe_reached=0
+for _ in $(seq 1 100); do
+    if [ -f "$work/ssh-probe-invoked" ]; then
+        probe_reached=1
+        break
+    fi
+    kill -0 "$probe_client_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if [ "$probe_reached" -ne 1 ]; then
+    printf '%s\n' 'client-interrupt: the sshp probe never reached its ssh call' >&2
+    kill "$probe_client_pid" 2>/dev/null || true
+    wait "$probe_client_pid" 2>/dev/null || true
+    failures=$((failures + 1))
+else
+    probe_term_started=$(date +%s)
+    kill -TERM "$probe_client_pid" 2>/dev/null || true
+    wait "$probe_client_pid" 2>/dev/null || probe_term_status=$?
+    probe_term_elapsed=$(( $(date +%s) - probe_term_started ))
+    if [ "$probe_term_status" -ne 130 ]; then
+        printf 'client-interrupt: SIGTERM during the sshp probe exited %s, expected 130\n' \
+            "$probe_term_status" >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$probe_term_elapsed" -gt 5 ]; then
+        printf 'client-interrupt: SIGTERM during the sshp probe took %ss to act on; the probe is back inside an uninterruptible command substitution\n' \
+            "$probe_term_elapsed" >&2
+        failures=$((failures + 1))
+    fi
+    probe_ssh_pid=$(cat "$work/ssh-probe-pid" 2>/dev/null || true)
+    if [ -n "$probe_ssh_pid" ] && kill -0 "$probe_ssh_pid" 2>/dev/null; then
+        sleep 0.3
+        if kill -0 "$probe_ssh_pid" 2>/dev/null; then
+            printf 'client-interrupt: the probe ssh (pid %s) survived the client exit\n' \
+                "$probe_ssh_pid" >&2
+            kill "$probe_ssh_pid" 2>/dev/null || true
+            failures=$((failures + 1))
+        fi
+    fi
+fi
+
 if [ "$failures" -ne 0 ]; then
     printf 'client-interrupt: %s failure(s)\n' "$failures" >&2
     exit 1

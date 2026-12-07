@@ -1794,3 +1794,28 @@ creation time` / `... observed task creation time`）。现在是一处：
   是已知取舍，不是缺陷。
 
 结论：这一路没有新发现，本轮的实质结论仍来自交付的四路只读评审与 Claude worker。
+
+### 2026-12-07 收口：客户端定向 TERM 被命令替换推迟（P1，已修）
+
+**症状**：桩 ssh `exec sleep 30`，1 秒后 `kill -TERM <sshp 的 pid>`，旧实现要 **31 秒**才退 130。
+机制是命令替换开子 shell，bash 3.2 与 dash 都把父 shell 的 trap 推迟到替换返回之后；会话路径
+看起来正常，是因为它直接调 `run_ssh_logged`、不在子 shell 里。
+
+**走过的弯路（记录在此，避免重做）**：先只在子 shell 帧里装 trap —— **实测无效**，因为
+`kill -TERM <pid>` 只发给父 shell，子 shell 收不到；信号必须由父 shell 接住，而父 shell 正
+阻塞在替换里。
+
+**修法**：探针改成主帧的后台任务 + `wait`（`wait` 可被信号打断）。三处配套：
+1. 后台帧自己装同一个 trap，负责杀掉**它**启动的 ssh（父 shell 够不到那个子进程）；
+2. `cleanup_ssh_runtime` 先收割该任务 pid，再收割 `sshp_foreground_ssh_pid`；
+3. 异步任务按 POSIX 默认接 `/dev/null`，用 fd 9 把 stdio 显式转交（`smoke/19` 的 stdin
+   断言当场把它抓出来）。
+
+**过程中被检查抓住的三个真错**（都不是测试太严）：
+- `probe_output` 只在成功分支赋值，`set -u` 在失败路径直接炸；
+- 远端**带非零退出码打印标记**（ready/needs-install/unsupported 退 42/127），只读成功分支
+  会把标记丢掉，`--check` 于是答 42 而不是 127、还多探一次；
+- `else` 分支里的 `$?` 原本是「探针的状态」，改结构后变成「`if` 判断的状态」，于是
+  launch-failure 判定拿到 1、错报成远端问题。三处都按「状态与输出分开取」重写。
+
+**红证**：`smoke/28` 新增用例在旧实现上跑出 `took 30s to act on`，改后 1 秒、无残留。

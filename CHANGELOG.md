@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.77](https://github.com/MisonL/agentq/releases/tag/v0.1.77)**（2026-12-07）— `sshp` 的探针移出命令替换：`kill -TERM` 从 31 秒后才生效变成立即生效。
 - **[v0.1.76](https://github.com/MisonL/agentq/releases/tag/v0.1.76)**（2026-12-06）— `npm` 的 manual dispatch 被自己的版本门禁挡住、README 里两处过期版本号、两份退出码表把「透传码」与「客户端产出的码」混为一谈；另附 0.1.75 的实测计数。
 - **[v0.1.75](https://github.com/MisonL/agentq/releases/tag/v0.1.75)**（2026-12-06）— 服务端补上 0.1.74 只装在安装器里的两道锁守卫（发布不得覆盖已有 pid、`kill -0` 的 EPERM 不是死亡），并把陈旧锁回收改成原子改名旁置。
 - **[v0.1.74](https://github.com/MisonL/agentq/releases/tag/v0.1.74)**（2026-12-06）— 维护锁的两条并发缺口：安装器在 `mkdir` 与写 pid 之间被挂起后，恢复者会覆盖新持有者的 pid，两个安装器同时持锁；`kill -0` 的 EPERM 被当成「进程已死」，别人持有的活锁会被回收。
@@ -103,6 +104,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-07  **`sshp` 的探针不再吞掉信号**。探针原先跑在 `probe_output=$(probe_remote_unix …)` 里，命令替换是子 shell，bash 3.2 与 dash 都要等它返回才执行父 shell 的 trap：桩 ssh `sleep 30` 时，1 秒后定向 `kill -TERM <客户端 pid>` 要**31 秒**才退 130——supervisor 按 pid 停服务时就是这个形状。改为「主帧后台任务 + `wait`」（`wait` 可被信号打断），后台帧自己装同一个 trap 负责杀掉它启动的 ssh，`cleanup_ssh_runtime` 先收割该任务；异步任务默认接 `/dev/null` 的 stdin 用 fd 9 显式转交（`smoke/19` 钉住 ssh 子进程不能拿到空 stdin）。`smoke/28` 新增用例：探针在飞时发 TERM，必须 5 秒内退 130 且不留 ssh——对旧实现实测 30 秒、红。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/19` 158 例、`smoke/28` 12 例
 
 2026-12-06  **文档与 CI 的三处过期声明**。`npm.yml` 的 `Run the same gate release.yml runs` 没有 `if: push`，而 `workflow_dispatch` 的 `GITHUB_REF_NAME` 是分支名，于是那条「手动打包 + dry-run」路径永远在门禁处失败（`N of 9 record(s) disagree with tag main`）；README 把自己的版本写成 `0.1.67`、把测试机记录写成 `0.1.42`（实际 `0.1.58`）；两份退出码表只列客户端生成的码，却没说远端/ssh 状态是原样透传的（实测 7/126/143/254 都会照传），也没说 `127` 在 `agentq` 上还有「远端 `agentq` 不存在」这个产出者、`130` 只有 POSIX 客户端产生（PowerShell 同样情形退 `143`）。三处都按实测改写。
   |  `./run-tests.sh` → 35 ran, 0 failed；`npm.yml` YAML 可解析（7 steps）
