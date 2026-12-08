@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.81](https://github.com/MisonL/agentq/releases/tag/v0.1.81)**（2026-12-08）— 被打断时清理不再指控自己已经删掉的文件；诊断里那三条 `refusing to remove an unsafe …` 消失。
 - **[v0.1.80](https://github.com/MisonL/agentq/releases/tag/v0.1.80)**（2026-12-07）— tombstone 保留期按 30 天真的生效；日志窗口读不出来时明确拒绝，不再当成 0 字节放行；CI 的 macOS 作业从 1 个检查扩到 6 个。
 - **[v0.1.79](https://github.com/MisonL/agentq/releases/tag/v0.1.79)**（2026-12-07）— `PATH` 里不可执行的 `ssh` 现在退 `2` 并点名，不再退 126/127 且把责任推给远端。
 - **[v0.1.78](https://github.com/MisonL/agentq/releases/tag/v0.1.78)**（2026-12-07）— `remove` 对「Pueue 已不认识的任务」不再退 2 并留下记录，改为收敛成已移除，避免记录毒化复用的数字 id。
@@ -107,6 +108,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-08  **被打断时的清理不再自相矛盾**。信号 trap 跑一次 `cleanup_client_runtime`，EXIT trap 再跑一次；第一次已经把客户端的临时**目录**删了，第二次那几个删除函数拿到的路径父目录已不存在，安全检查（要求父目录安全）于是判「unsafe」并各打一行——实测每次被 TERM/INT/HUP 打断都稳定输出 3 条 `refusing to remove an unsafe …`，而实际什么都没留下（rc=130）。现在 7 个删除函数把「路径不存在」当「无事可做」返回 0；**存在但确实不安全**的路径仍然拒绝（`smoke/05` 钉那个方向），空路径仍返回 2（那是编程错误，不能静默）。顺带核过一条旧结论：`agentq` 的平台探针**已经**可被定向 TERM 立刻打断（实测 `alive_at_term=yes`, rc=130, 0s），那一轮记的 P1 是过期条目。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/28` 12 例（三个信号各一批新断言，旧实现 3 红）、`smoke/05` 126 例
 
 2026-12-07  **macOS CI 扩检查的收尾**：第一版把 `smoke/19` 也放进了 macOS 作业，它失败了——`19` 的 PowerShell 路由用例会起 `pwsh`，而 pwsh 自己的运行时会把 `.dotnet` 目录丢进该检查的私有 `TMPDIR`，于是检查的「TMPDIR 必须干净」断言（设计上正确）把它报成了泄漏的临时文件。`19` 从 macOS 作业移除，它仍在 linux 与 windows 作业里跑（那里才有真的解释器给它碰上）；macOS 跑 02/05/28/34。
   |  CI run 2026-12-07（0.1.80）：该作业 02=70 例、05=125、28=12、34=45 link 全通，19 红在 `.dotnet` 残留

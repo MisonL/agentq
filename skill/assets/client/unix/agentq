@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.80'
+agentq_client_version='0.1.81'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -989,6 +989,20 @@ windows_argument_verify_identity() {
 }
 
 windows_argument_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+
     windows_argument_remove_path=$1
     windows_argument_remove_expected_identity=${2:-}
     if windows_argument_file_is_safe "$windows_argument_remove_path"; then
@@ -1139,6 +1153,19 @@ agentq_ssh_log_require_existing_file() {
 }
 
 agentq_ssh_log_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
     if agentq_ssh_log_file_is_safe "$1"; then
         if ! rm -f -- "$1"; then
             printf '%s: failed to remove SSH diagnostic temporary file: %s\n' "$program" "$1" >&2
@@ -1186,6 +1213,19 @@ mutation_output_require_existing_file() {
 }
 
 mutation_output_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
     if mutation_output_file_is_safe "$1"; then
         if ! rm -f -- "$1"; then
             printf '%s: failed to remove mutation output temporary file: %s\n' "$program" "$1" >&2
@@ -1276,6 +1316,19 @@ operation_output_require_existing_file() {
 }
 
 operation_output_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
     if operation_output_file_is_safe "$1"; then
         if ! rm -f -- "$1"; then
             printf '%s: failed to remove operation recovery output temporary file: %s\n' "$program" "$1" >&2
@@ -1521,6 +1574,19 @@ recovery_output_require_existing_file() {
 }
 
 recovery_output_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
     if recovery_output_file_is_safe "$1"; then
         if ! rm -f -- "$1"; then
             printf '%s: failed to remove submit recovery output temporary file: %s\n' "$program" "$1" >&2
@@ -1784,7 +1850,9 @@ trap 'cleanup_client_runtime || true' EXIT
 # both change the signal exit code and (via the EXIT trap) run cleanup a second
 # time. Measured 2026-10-12: `trap 'f; exit 130' TERM` with f returning 3 exits
 # 3, not 130.  `|| true` makes the 130 authoritative; cleanup is idempotent so
-# the EXIT trap's second run is harmless.
+# the EXIT trap's second run is harmless -- and, since 0.1.81, silent: the
+# removal helpers read an already-removed path as "nothing to do" instead of
+# refusing it as unsafe (the parent directory is gone by then).
 #
 # The EXIT slot carries `|| true` for the SAME reason, measured 2026-10-13: the
 # body's own exit code (a `wait`'s 5/6, a `lookup`'s 3, a rejected argument's 2,
@@ -2451,6 +2519,20 @@ platform_probe_verify_identity() {
 }
 
 platform_probe_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+
     platform_probe_remove_path=$1
     platform_probe_remove_expected_identity=${2:-}
     if platform_probe_file_is_safe "$platform_probe_remove_path"; then
@@ -2555,6 +2637,20 @@ windows_encoding_verify_identity() {
 }
 
 windows_encoding_remove_file() {
+    # Absent is not "unsafe".  Cleanup runs TWICE -- the signal trap, then the
+    # EXIT trap -- and the first pass removes the client temp DIRECTORY, so the
+    # second pass sees paths whose parent is gone and the safety predicate
+    # (which requires a safe parent) refuses them.  Measured 2026-12-08: three
+    # spurious "refusing to remove an unsafe ..." lines on every interrupted
+    # shutdown, all with rc=130 and nothing actually left behind.  A path that
+    # does not exist has nothing to refuse; a path that EXISTS and is unsafe
+    # still refuses below.
+    # An EMPTY path is still a programming error (2), not "nothing to do" --
+    # it stays a failure so a cleared-but-still-referenced global cannot pass
+    # silently; only the message is gone, since there is no name to print.
+    [ -n "${1:-}" ] || return 2
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+
     windows_encoding_remove_path=$1
     windows_encoding_remove_expected_identity=${2:-}
     if windows_encoding_file_is_safe "$windows_encoding_remove_path"; then

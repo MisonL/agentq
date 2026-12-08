@@ -1904,3 +1904,24 @@ creation time` / `... observed task creation time`）。现在是一处：
 PS 清单判成「缺失」、把我的五个名字判成「多余」，`smoke/01` 直接红。改成 `for smoke_check in`
 即可——正则只认那个变量名。这条规则本身没问题（它防的是「加了 PS 检查却没进 Windows 循环」），
 值得记住的是：**在 ci.yml 里写 `for check in` 是有代价的**，它是一份被机器审计的清单。
+
+### 2026-12-08 收口：被打断时的清理自相矛盾（P3，已修）；一条过期 P1 核销
+
+**症状**：每次 `TERM`/`INT`/`HUP` 打断客户端，stderr 稳定出现三行
+`refusing to remove an unsafe <X> temporary file: …`，而临时目录里什么都没留下（rc=130）。
+三行分别点 SSH 诊断、operation recovery 输出、Windows 参数文件。
+
+**机制**：信号 trap 跑 `cleanup_client_runtime`，随后 `exit 130` 又触发 EXIT trap 再跑一遍。
+第一次已把客户端的临时**目录**删掉，第二次那 7 个删除函数收到的路径父目录已不存在，
+而它们的安全谓词要求「父目录是安全的客户端临时目录」——于是判 unsafe、各打一行。
+断言里那句「cleanup 幂等所以第二遍无害」只对**退出码**成立，对**输出**不成立。
+
+**修法**：7 个 `*_remove_file` 开头加两条：路径为空 → `2`（编程错误，仍要响，只是没名字可打）；
+路径不存在且不是软链 → `0`（无事可做）。**存在但不安全**的路径照旧拒绝，`smoke/05` 钉那个方向；
+`smoke/28` 新增反向断言（三个信号各一条），旧实现 3 红。
+
+**核销一条过期 P1**：`docs/PLAN.md` 第二十轮记的「`agentq` 的 `run_platform_probe` 仍前台 ssh，
+定向 TERM 被推迟」已不成立。实测（桩 ssh `sleep 30`、3 秒后定向 TERM）：
+`alive_at_term=yes rc=130 elapsed=0s`，无残留。`run_platform_probe` 早已是
+「后台 ssh + `wait` 轮询」形态，且没有被 `$( )` 包住——那条记录是重构成形之前的。
+**结论修正写在这里，不改历史条目。**

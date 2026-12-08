@@ -206,6 +206,21 @@ for signal_name in TERM INT HUP; do
         failures=$((failures + 1))
     fi
 
+    # A doubled cleanup must not ACCUSE itself.  The signal trap runs the
+    # cleanup and the EXIT trap runs it again, so the second pass sees paths
+    # whose client temp DIRECTORY the first pass already removed -- and the
+    # safety predicate (it requires a safe parent) used to refuse those
+    # loudly: three "refusing to remove an unsafe ..." lines on every
+    # interrupted shutdown, with nothing actually left behind (measured
+    # 2026-12-08, rc=130).  The removal helpers now read "absent" as "nothing
+    # to do"; a path that EXISTS and is unsafe still refuses -- 05 pins that
+    # direction, this one pins the other.
+    if grep -q 'refusing to remove an unsafe' "$work/err.$signal_name"; then
+        printf 'client-interrupt: SIG%s made cleanup accuse paths it had already removed: %s\n' \
+            "$signal_name" "$(tr '\n' '|' < "$work/err.$signal_name")" >&2
+        failures=$((failures + 1))
+    fi
+
     # Zero residue, counted in the redirected TMPDIR.  The askpass wrapper is the
     # one that matters most -- it is the file whose loss would leave a handle on
     # the password -- but the count covers every temporary the client allocated.
