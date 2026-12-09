@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.84](https://github.com/MisonL/agentq/releases/tag/v0.1.84)**（2026-12-09）— `remove --request` 加固：隔离目录不再跟随软链（P1），搬移改为 link-then-unlink 的原子形态，成功路径补 fsync。
 - **[v0.1.83](https://github.com/MisonL/agentq/releases/tag/v0.1.83)**（2026-12-09）— `smoke/12` 增加 `remove --request` 的三条用例，并在真机 Windows PowerShell 5.1 上跑通（含变异红证）。
 - **[v0.1.82](https://github.com/MisonL/agentq/releases/tag/v0.1.82)**（2026-12-09）— 新增 `remove --request <id> --confirm`：`pueue add` 失败后卡在 `adding` 的记录终于有了显式退役出口，不用再手改 `~/.agentq/requests/`。
 - **[v0.1.81](https://github.com/MisonL/agentq/releases/tag/v0.1.81)**（2026-12-08）— 被打断时清理不再指控自己已经删掉的文件；诊断里那三条 `refusing to remove an unsafe …` 消失。
@@ -111,6 +112,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-09  **`remove --request` 加固**（0.1.82 的功能，独立复审后修）。P1：记录隔离目录 `.legacy-orphans` 原先不校验类型与软链，`mkdir -p`/`mv` 会跟随预置软链把记录搬到数据树之外，**却仍然返回 `retired:true`**；现在软链、非目录一律拒绝（`deployment_state`），已存在的目录收窄到 0700。搬移从 `mv` 改为 `ln` + 校验 + `rm`（`mv` 会静默覆盖同名目标、会移进目录目标），成功后 fsync 隔离区与 records 目录；`find_request_task` 的「Pueue 读不出」归回 `2`（与 `remove`/`logs`/`cancel` 一致），歧义才 `4`；`prepared` 记录的提示改为「同 id 重试 submit」而不是指向不存在的 task id。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/27` 202 例（+12）；去掉软链守卫 → r4 四条全红；去掉 `umask 077` → `755, expected 700`
 2026-12-09  **Windows 5.1 真机补验**。0.1.82 的 `remove --request` 在两份客户端各加了一个分支，但只有本机 pwsh 7 跑过——补上 `smoke/12` 的三条用例（缺 `--confirm` 本地拒绝且**不调 ssh**；合法形态**逐字转发**并透传服务端 `{"retired":true}`；短 id 本地拒绝），并在用户点名的测试机（Windows 10 19045 + Windows PowerShell `5.1.19041.3996`）上跑完 `12` 的 **100 例全绿**（`ps51=covered`）。转发断言必须**解 base64 再比**：客户端把 `agentq_run 'remove' '--request' '<id>' '--confirm'` 放进编码后的 wrapper，直接 grep argv 会对着任何一次调用都"通过"。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/12` POSIX 232 例、Windows 宿主 100 例；把 `.ps1` 分支换成 `$false` 后真机报 3 红
 2026-12-09  **给卡在 `adding` 的记录一条出口**。`pueue add` 失败会在记录写完之后发生，记录停在 `adding` 且**没有 task id**：`lookup` 按 label 重查 Pueue（任务真出现了就会被接管），没有任务时永远答 `4`；`remove` 要 task id、`cancel` 要运行中的任务，两者都用不上——此前唯一的解法是手工翻 `~/.agentq/requests/`。新增 `remove --request <request-id> --confirm`：服务端先按 `agentq:<id>` 问 Pueue，**报出任务就拒绝**并让你改走 `remove <task-id>`、问不清退 `4`；确认无任务后把记录**移动**（字节完整）到 records 目录下的 `.legacy-orphans/<id>.retired.json`（prune 不碰那里，证据留着），响应 `{"request_id": …, "retired": true}`，该 request id 随即可复用。两份客户端同步支持，`--confirm` 与服务端双检。**刻意不做自动 TTL 回收**：`adding` 的语义是「不知道是否已入队」，自动归档在慢网/大集群上会误判，重复执行远端命令比废掉一个 id 昂贵得多。

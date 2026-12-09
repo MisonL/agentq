@@ -2,7 +2,7 @@
 
 Remote task queue over SSH, backed by [Pueue](https://github.com/Nukesor/pueue) 4.0.4.
 
-**Version:** 0.1.83 — the deployment unit (`skill/assets/`, 23 files) ships as one
+**Version:** 0.1.84 — the deployment unit (`skill/assets/`, 23 files) ships as one
 version; releases are tagged in git, indexed at the top of [`CHANGELOG.md`](CHANGELOG.md),
 and verified by the [`release.yml`](.github/workflows/release.yml) tag/version gate.
 
@@ -109,7 +109,7 @@ Until a credential is configured, install from a **pinned checkout** of this
 repository (the tag must match the release you want; `main` moves):
 
 ```sh
-git clone --depth 1 --branch v0.1.83 https://github.com/MisonL/agentq.git
+git clone --depth 1 --branch v0.1.84 https://github.com/MisonL/agentq.git
 cd agentq && npm run verify:pack
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq --check
@@ -130,7 +130,7 @@ npx agentq-skill@<version> --dest ~/.agents/skills/agentq
 npx agentq-skill@<version> --dest ~/.agents/skills/agentq --check
 ```
 
-`<version>` is this release's version, `0.1.83`. (Written as a placeholder on
+`<version>` is this release's version, `0.1.84`. (Written as a placeholder on
 purpose: a literal `<package>@<digits>` reads as an SSH `user@host` to the
 host-identifier check, which is fail-closed and stays that way.)
 

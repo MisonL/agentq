@@ -253,6 +253,74 @@ if [ ! -e "$work/data/agentq-requests/.legacy-orphans/$submit_id.retired.json" ]
     printf 'write-paths r1: the retired record was not preserved in the quarantine directory\n' >&2
     failures=$((failures + 1))
 fi
+# The quarantine directory is the one place a retired record's bytes survive, so
+# its MODE is part of the contract: created under this server's own umask 077 it
+# must be 0700, not the caller's umask 022 -- otherwise the file names (request
+# ids) are listable by other users even though each file is 0600.  smoke/18
+# pins the same rule for the tombstone-side quarantine; this is the records-side
+# one, which only this command creates.  An unreadable mode is a failure, never
+# a skip.
+cases=$((cases + 1))
+retire_quarantine="$work/data/agentq-requests/.legacy-orphans"
+retire_mode=$(stat -c '%a' -- "$retire_quarantine" 2>/dev/null || stat -f '%Lp' "$retire_quarantine" 2>/dev/null) || retire_mode=''
+if [ "$retire_mode" != 700 ]; then
+    printf 'write-paths r1: the records quarantine directory is %s, expected 700\n' \
+        "${retire_mode:-unknown}" >&2
+    failures=$((failures + 1))
+fi
+
+# A PLANTED SYMLINK at the quarantine path must be refused, not followed: `mv`
+# would land the record outside the data tree while the command still answered
+# retired:true (measured 2026-12-09 by review).  The refusal is the same class
+# and shape the legacy-record quarantine uses.
+clear_runtime
+write_stub "$empty_tasks"
+put_record "$submit_id" adding null null
+rm -rf "$work/data/agentq-requests/.legacy-orphans"
+mkdir -p "$work/outside"
+ln -s "$work/outside" "$work/data/agentq-requests/.legacy-orphans"
+run_case r4 remove --request "$submit_id" --confirm
+assert_rc r4 2
+assert_err_has r4 'reason=deployment_state'
+assert_err_has r4 'invalid AgentQ request quarantine directory'
+cases=$((cases + 1))
+if [ -e "$work/outside/$submit_id.retired.json" ]; then
+    printf 'write-paths r4: the record was moved through a planted symlink\n' >&2
+    failures=$((failures + 1))
+fi
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r4: the record disappeared even though the retirement was refused\n' >&2
+    failures=$((failures + 1))
+fi
+rm -f "$work/data/agentq-requests/.legacy-orphans"
+rm -rf "$work/outside"
+
+# A VISIBLE task for this request means the add DID reach Pueue: refuse and name
+# the task, so the caller removes that task instead of burning the id.
+clear_runtime
+write_stub '{"tasks":{"7":{"id":7,"created_at":"2026-09-29T00:00:00Z","group":"agentq","label":"agentq:'"$submit_id"'","status":"Queued"}},"groups":{"agentq":{"status":"Running","parallel_tasks":1},"default":{"status":"Running","parallel_tasks":1}}}'
+put_record "$submit_id" adding null null
+run_case r5 remove --request "$submit_id" --confirm
+assert_rc r5 2
+assert_err_has r5 'Pueue reports task 7 for this request'
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r5: the record was retired even though Pueue reported a task\n' >&2
+    failures=$((failures + 1))
+fi
+
+# A `prepared` record is retry-able, not stuck: the advice must say so, since
+# "use remove <task-id>" points at a task id that cannot exist yet.
+clear_runtime
+write_stub "$empty_tasks"
+put_record "$submit_id" prepared null null
+run_case r6 remove --request "$submit_id" --confirm
+assert_rc r6 2
+assert_err_has r6 'state=prepared'
+assert_err_has r6 'retry submit'
+clear_runtime
+
 # Retiring twice is not idempotent-by-design: the second call finds no record.
 run_case r2 remove --request "$submit_id" --confirm
 assert_rc r2 2
@@ -266,7 +334,8 @@ if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
     printf 'write-paths r3: remove --request without --confirm retired the record anyway\n' >&2
     failures=$((failures + 1))
 fi
-find "$work/data/agentq-requests/.legacy-orphans" -mindepth 1 -delete 2>/dev/null
+[ -d "$work/data/agentq-requests/.legacy-orphans" ] &&
+    find "$work/data/agentq-requests/.legacy-orphans" -mindepth 1 -delete 2>/dev/null || true
 find "$work/data/agentq-requests" -maxdepth 1 -name '*.json' -delete
 clear_runtime
 

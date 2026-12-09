@@ -1949,7 +1949,7 @@ PS 清单判成「缺失」、把我的五个名字判成「多余」，`smoke/0
   可以手工还原；request id 随即可再次 `submit`——本来就没入队。
 - 非 `adding` 记录退 2；漏 `--confirm` 退 2（两份客户端与服务端三处都查）。
 
-**为什么不复用 tombstone**：tombstone 以 **task id** 为键，而这条记录从来没有 task id；
+**为什么不复用 tombstone**：~~tombstone 以 **task id** 为键~~（**2026-12-09 更正：这句话是错的**——`request_tombstone_path()` 用的是 **request id**，`task_id` 只是文件里的字段。不复用的真正理由有三条：tombstone 记的是 `state=removed` 的真实任务、它要求一个数字 `task_id`、而且 `submit` 见到同 request id 的 tombstone 会**拒绝复用**该 id——三条都与退役的目的相反）；这条记录从来没有 task id，原句后面那半句仍成立：
 硬塞一个 `task_id: 0`/`null` 会污染 tombstone 的 schema 校验（`smoke/18` 钉着那个形状）。
 
 **取证**：`smoke/27` 新增 r1/r2/r3（退役成功 + 记录离位 + 保留件在隔离区；二次退役退 2；
@@ -1987,3 +1987,33 @@ Windows 宿主只跑 100 例、POSIX 宿主跑 232 例，差额是 `NOT-covered(
 - **ssh 的 stdin 通道在该机约 128 KiB 就截断**：`tar czf - | ssh … 'tar xzf -'` 静默只过去
   126 KiB，`base64 | ssh … 'base64 -d'` 同样截短，而 `scp` 传输后 sha256 一致。以后往这类主机
   送二进制一律走 `scp`/sftp，别用管道。
+
+### 2026-12-09 复审 `retire_adding_request`：一个 P1、三个 P2 落地
+
+对 0.1.82 新加的服务端函数做了一轮独立的只读评审（换一个视角、只看这一个函数）。**最严重的发现是 P1：**
+隔离目录 `.legacy-orphans` 的类型和软链从未校验，`mkdir -p` 与 `mv` 都会**跟随**预置的软链，于是记录被搬到
+数据树之外（可能跨文件系统、`mv` 退化成 copy+unlink），而命令仍以 0 退 0 并打印 `retired:true`——
+「证据留在隔离区」这个核心承诺静默失效。同文件里给 tombstone 侧写隔离区的那段对这种形状是硬拒绝
+（`deployment_state`），可见这不是新问题，是我漏抄了守卫。现在四道检查：`-L` 拒绝、非目录拒绝、
+建目录后再确认类型、已存在的目录收窄到 0700。
+
+其余三条：
+
+- **P2 原子性**：原来「先测后 `mv`」。`mv` 默认覆盖同名目标、且目标若是目录会**移进去**而不是拒绝；
+  竞态下可能出现「源没了、期望路径没有保留件」。改成 `ln`（EEXIST 原子失败，目录/软链都拒）
+  → 校验目标是普通文件 → `rm` 源 → 再确认源已消失。失败只可能是「什么都没发生」或「两边都在」。
+- **P2 退出码**：`find_request_task` 的 rc=3（Pueue 读不出）被我笼统归到 4。`remove`/`logs`/`cancel`
+  对同一条件都是 2，现在也归 2，rc=4（歧义）才保留 4——这条命令存在的意义就是把那个问题答掉。
+- **P2 持久性**：成功路径只有一个裸 `mv`。归档路径是 fsync 过的，这里补 `durable_sync_directory`
+  （隔离区 + records 各一次）：调用方已经被告知 `retired:true`，掉电后记录不该复活。
+  顺带把 `jq` 末句补上 `|| fail`（那个上下文 `set -e` 是关的，jq 失败会让进程返回 5，被读成「已移除」）。
+
+文案也随状态分岔：`prepared` 不再被指向 `remove <task-id>`（它没有 task id，正确做法是同 id 重试 `submit`）。
+
+**取证**：`smoke/27` 190 → 202 例。新增 r4（预置软链 → 2 + `deployment_state`，记录既没被搬走也没消失）、
+r5（Pueue 报出任务 → 2 且点名 task id，记录保留）、r6（`prepared` → 2 且建议重试 submit）、
+以及隔离目录 0700 的断言。红证各做了一次：去掉 `-L` 守卫 → r4 四条全红（含 "moved through a planted
+symlink"）；去掉 `umask 077` → `755, expected 700`。
+
+**仍未覆盖**（明确记下，不假装）：`.legacy-orphans` 是**普通文件**而非软链的形态、以及目标已存在
+（两次并发退役）的形态没有用例；`ln` 在 NFS 等不支持硬链接的文件系统上的行为没有实测。
