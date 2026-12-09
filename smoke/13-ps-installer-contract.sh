@@ -194,7 +194,29 @@ expect_rejected() {
     local expected=$1
     shift
     local label=$*
-    cases=$((cases + 1))
+    # --- the directory predicates must be able to return TRUE --------------------
+# A tightened file predicate (2026-11-21) started refusing directories unless
+# told otherwise, and two "artifact"/"directory" wrappers kept forwarding to it
+# without the switch.  Result: Test-NonReparseDirectoryPath could never return
+# true for a real directory, so the Windows installer refused every stage path
+# and every existing root -- i.e. it could neither install nor upgrade, exit 2,
+# on all Windows hosts (measured 2026-12-09).  This is a STATIC rule on purpose:
+# running the installer needs admin, pueue binaries and a service, so there is
+# no behavioural case that could cover it here.  It pins the two forwardings
+# that made the predicates directory-capable.
+installer_forwarding=0
+grep -q 'Test-NonReparseFilePath -Path \$Path -AllowMissing:\$AllowMissing -AllowDirectory' "$installer" || installer_forwarding=1
+grep -q 'Require-Path -Path \$StageDirectory -AllowDirectory' "$installer" || installer_forwarding=2
+cases=$((cases + 1))
+if [ "$installer_forwarding" -ne 0 ]; then
+    case "$installer_forwarding" in
+    1) printf 'ps-installer: Test-NonReparseDirectoryPath no longer asks the file predicate to allow a directory\n' >&2 ;;
+    *) printf 'ps-installer: the stage directory is validated as a FILE, which can never pass\n' >&2 ;;
+    esac
+    failures=$((failures + 1))
+fi
+
+cases=$((cases + 1))
     local status=0
     (cd "$work" && HOME="$work/home" run_asset "$installer" "$@" >"$work/out" 2>"$work/err") || status=$?
     if [ "$status" -eq 0 ]; then

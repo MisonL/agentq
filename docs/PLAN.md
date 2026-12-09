@@ -2034,3 +2034,30 @@ symlink"）；去掉 `umask 077` → `755, expected 700`。
 
 **仍然没覆盖**（明确留在边界里，不假装清零）：`.legacy-orphans` 所在文件系统不支持硬链（NFS）时的行为；
 退役与 `pueue add` 真正并发的竞态（只在单线程冒烟里验证了先后顺序）。
+
+### 2026-12-09 真机：Windows 服务端安装/升级/回滚 —— 顺带发现它根本装不上
+
+用户授权在一台点名的 Windows 测试机上验证服务端。探测发现那台机上**已有 0.1.30 的真实部署**
+（`C:\ProgramData\AgentQ` + 计划任务 `AgentQ Pueued`，pueued 在跑），所以这次同时覆盖了「升级」而不是只有「新装」。
+
+**第一步就失败**：安装器退 `2`，消息 `Required AgentQ path must be a regular non-reparse path: <stage>`。
+先换路径（用户目录 → `C:\ProgramData`）仍失败，说明与位置无关；读代码后根因清楚：2026-11-21 把
+`Test-NonReparseFilePath` 收紧成「目录一律拒绝，除非 `-AllowDirectory`」，而两个包装谓词
+（`Test-NonReparseArtifactPath`、`Test-NonReparseDirectoryPath`）继续按老签名转发，
+于是**任何一个已存在的目录都会判 false**——stage 目录、数据源、staging root、existing root 全中。
+后果是这台机器的安装器**既不能新装也不能升级**，全部退 `2`，且错误消息还把人指向「路径有问题」。
+
+**修法**：目录专用谓词转发 `-AllowDirectory`；`Require-Path` 加同名开关，只在 stage 目录那一处传；
+其余调用（SHA-256 输入、可执行文件）保持严格——那条收紧本身是对的，错的是包装层没跟着改。
+
+**真机证据**（同一台机，同一次会话）：
+- 0.1.30 → 0.1.86 安装成功，`exit 0`，报告 `{"updated_atomically":true,"scheduled_task":"AgentQ Pueued","legacy_backup":null}`；
+- 部署版本 `agentq_version='0.1.86'`，pueued 进程 1 个、计划任务 `Ready`，`C:\ProgramData` 下无 `AgentQ.*` 残留；
+- 协议端到端（直接调服务端）：`status` 返回整个队列、`submit` → task 307、`lookup` → `reused:true`、
+  `wait`/`logs` 带完整任务 JSON、`remove` → `{"task_id":307,"removed":true}`；
+- **回滚**：停机 → 用升级前整目录副本覆盖 → 启动计划任务 → 版本回到 `0.1.30`、pueued 在跑、`status` 可用；
+- 再升回 0.1.86（`exit 0`）作为最终状态。
+
+**同类问题的教训**：谓词收紧时，凡是被它「包装」的函数都要一起改；只改底层会让上层静默变成
+「永远 false」，而错误消息说的是「路径不合法」——最费时间的一种误导。静态规则（`smoke/13` 新增）
+钉住两处转发与 stage 调用，因为跑真安装需要管理员、pueue 二进制和服务，冒烟里无法行为化。
