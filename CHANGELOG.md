@@ -114,6 +114,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-10  **文档更正（无代码变更，不打 tag）**：`CLAUDE.md` 里「Windows 服务端安装路径没有真机证据」已过期——2026-12-09 补上了 0.1.30 → 0.1.86 的升级、协议端到端与回滚证据；`docs/verification-status.md` 增加对应小节，并记下那次验证发现的安装器 P1（目录谓词恒 false，任何 Windows 主机都装不上）。
+  |  `sh scripts/release-gate.sh v0.1.86` → 9 record(s)；`smoke/01`、`/16`、`/31`、`/34` 全绿
 2026-12-09  **Windows 服务端安装器此前在任何主机上都无法安装或升级**（P1，真机发现）。2026-11-21 把文件谓词收紧成「拒绝目录，除非显式允许」后，两个包装谓词仍在用严格版本：`Test-NonReparseArtifactPath` 与 `Test-NonReparseDirectoryPath` 都转发到它而不带开关，于是**目录永远返回 false**——`Require-Path -Path $StageDirectory`、数据源、staging root、existing root 全部报 `must be a regular non-reparse path` 并退 `2`。修法：目录专用谓词转发 `-AllowDirectory`，`Require-Path` 增加同名开关且只在 stage 目录那一处使用，其余（哈希、执行）保持严格。真机验证：0.1.30 的部署 → 安装 0.1.86（`updated_atomically: true`、无残留）→ `status`/`submit`/`lookup`/`wait`/`logs`/`remove` 全通 → 回滚到 0.1.30 副本（服务恢复、协议可用）→ 再升回 0.1.86。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/13` 13 例（+1 静态规则）；还原两处修复后该规则立即报红
 2026-12-09  **补齐 `remove --request` 剩下的两种形状**。r7：隔离路径若是**普通文件**（不是软链）也必须退 `2` + `deployment_state`，记录不动——只特判软链的回归会在这里露出原始 `mkdir` 诊断。r8：同 id 已有一份 `*.retired.json` 时必须拒绝并**保留旧副本**（`ln` 的 EEXIST 加上前置检查），既不覆盖也不退役。另把「退役后同一个 id 再 `submit`」这条语义边界写进 `SKILL.md` 与 `references/contract.md`：若当时那次 `pueue add` 其实成功了、任务晚一点才可见，`submit` 的恢复分支会接管它并报 `reused: true`，而 payload 一致性校验不会执行——同 id 重试只适合「命令完全一样」，换命令要用新的 request id。
