@@ -1956,3 +1956,34 @@ PS 清单判成「缺失」、把我的五个名字判成「多余」，`smoke/0
 缺 `--confirm` 不动记录），旧服务端 4 红（`expected exit 0, got 2`、`.retired` 缺失、记录仍在、
 保留件不存在）。客户端侧只做了参数转发，`smoke/05`/`12` 的既有用例覆盖它们的校验；
 **Windows PowerShell 5.1 真机未验**（无 Windows），PS 侧仅 `pwsh` 解析通过。
+
+### 2026-12-09 真机 Windows PowerShell 5.1 补验（0.1.82 的客户端分支）
+
+用户点名了一台 Windows 测试机（Windows 10 19045、Windows PowerShell `5.1.19041.3996`、
+Git Bash、另有 pwsh 7），于是把「PS 侧只有本机 pwsh 7 的解析」这条边界补掉。**地址与用户名不入仓。**
+
+**做了什么**：`smoke/12` 增加三条 `remove --request` 用例，然后在该机以
+`AGENTQ_SMOKE_PWSH=powershell.exe` 跑完整个 `12`：**100 例全绿**（`ps51=covered`）。
+Windows 宿主只跑 100 例、POSIX 宿主跑 232 例，差额是 `NOT-covered(needs-non-Windows)` 与
+`NOT-covered(needs-POSIX-pipes)` 的用例——这不是跳过，而是检查自己报出来的覆盖缺口。
+
+**红证（在该机上做的变异）**：把 `.ps1` 里那条分支的条件换成 `$false` 后，同一次运行报
+**3 条失败**：`a valid remove --request exited 2, expected 0`、
+`without --confirm lacked the controlled message`、以及短 id 那条。恢复后重新全绿。
+
+**写用例时踩的两个坑（都已修）**：
+
+1. **转发断言必须解 base64**。客户端不是把 argv 直接放进命令行，而是把
+   `agentq_run 'remove' '--request' '<id>' '--confirm'` 塞进编码后的 wrapper。
+   第一版直接 `grep -F "remove --request …"` 记录下来的调用，结果**对着任何一次调用都会通过**
+   （它匹配的是 wrapper 里的函数定义），红证一跑就露馅。
+2. **参数在 wrapper 里是单引号包着的**，所以解出来要 `tr -d "'"` 再按顺序比；
+   否则匹配不到但原因是引号，不是没转发。
+
+**顺带记下的两个环境事实**（对以后在同一类机器上取证有用）：
+
+- 该机的 `python3` 是 Microsoft Store 的占位别名，`python` 才是真解释器。`12` 开头的
+  `python3 -c 'import sys'` 探针就是为这种机器加的：探不通它报 `NOT run` 而不是假绿。
+- **ssh 的 stdin 通道在该机约 128 KiB 就截断**：`tar czf - | ssh … 'tar xzf -'` 静默只过去
+  126 KiB，`base64 | ssh … 'base64 -d'` 同样截短，而 `scp` 传输后 sha256 一致。以后往这类主机
+  送二进制一律走 `scp`/sftp，别用管道。

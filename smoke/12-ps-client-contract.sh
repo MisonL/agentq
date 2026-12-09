@@ -4397,6 +4397,132 @@ if grep -qF 'iso output NOT-covered' "$work/out"; then
     printf 'ps-client: iso output NOT-covered(the pwsh on this host has no ConvertFrom-Json -DateKind, and 7.0-7.4 coerce ISO-8601 strings to DateTime)\n' >&2
 fi
 
+# --- remove --request: the stuck-`adding` retirement (0.1.82) ----------------
+# The server form takes a REQUEST id where every other `remove` takes a task id,
+# so the client has its own branch for it: a wrong branch here either forwards a
+# task-id-shaped argument or drops `--confirm`, and the server would then refuse
+# at run time instead of the argument error the caller needs.  Three directions:
+# missing --confirm is refused LOCALLY (the stub must not be reached), the valid
+# form is forwarded verbatim, and a short id is refused rather than forwarded.
+cases=$((cases + 3))
+retire_dir="$work/retire-request"
+mkdir -p "$retire_dir"
+retire_id=AQSUB-RETIRE-0000001
+if [ "$client_arg" != "$client" ]; then
+    retire_stub="$retire_dir/ssh.cmd"
+    printf '%s\r\n' \
+        '@echo off' \
+        'if "%~1"=="-V" (echo OpenSSH_for_Windows_9.5p1 1>&2 & exit /b 0)' \
+        'echo %*>>"%AQ_RETIRE_CALLS%"' \
+        "echo {\"request_id\":\"$retire_id\",\"retired\":true}" \
+        'exit /b 0' > "$retire_stub"
+    retire_arg=$(cygpath -w "$retire_stub")
+    retire_calls=$(cygpath -w "$work/retire-request.calls")
+else
+    retire_stub="$retire_dir/ssh"
+    cat > "$retire_stub" <<RETIRE_STUB
+#!/bin/sh
+for retire_arg_one in "\$@"; do
+    if [ "\$retire_arg_one" = -V ]; then
+        printf 'OpenSSH_9.9p1, LibreSSL 3.3.6\n' >&2
+        exit 0
+    fi
+done
+printf '%s\n' "\$*" >> "\$AQ_RETIRE_CALLS"
+printf '{"request_id":"$retire_id","retired":true}\n'
+exit 0
+RETIRE_STUB
+    chmod 700 "$retire_stub"
+    retire_arg="$retire_stub"
+    retire_calls="$work/retire-request.calls"
+fi
+: > "$retire_calls"
+
+# (1) no --confirm: a local refusal, and the stub must NOT be reached.
+status=0
+AGENTQ_SSH="$retire_arg" AQ_RETIRE_CALLS="$retire_calls" AGENTQ_REMOTE_PLATFORM=unix \
+    AGENTQ_HOST=smoke-host AGENTQ_CONFIG="$work/absent-config" \
+    "$pwsh_binary" -NoProfile -NonInteractive -File "$client_arg" remove --request "$retire_id" \
+    >"$work/retire-1.out" 2>"$work/retire-1.err" || status=$?
+if [ "$status" -ne 2 ]; then
+    printf 'ps-client: remove --request without --confirm exited %s, expected 2\n' "$status" >&2
+    head -3 "$work/retire-1.err" >&2 || true
+    failures=$((failures + 1))
+elif ! grep -qF 'remove --request requires' "$work/retire-1.err"; then
+    # One message covers both the "no --confirm" and the "wrong arity" shape:
+    # the two clients diagnose a 2-argument form identically, and pinning the
+    # exact wording of one branch here would make a text edit look like a
+    # contract break.
+    printf 'ps-client: remove --request without --confirm lacked the controlled message: %s\n' \
+        "$(head -2 "$work/retire-1.err" | tr '\n' '|')" >&2
+    failures=$((failures + 1))
+elif [ -s "$retire_calls" ]; then
+    printf 'ps-client: remove --request without --confirm still reached ssh: %s\n' \
+        "$(head -1 "$retire_calls")" >&2
+    failures=$((failures + 1))
+fi
+
+# (2) valid form: exit 0, forwarded verbatim, the server answer passes through.
+status=0
+AGENTQ_SSH="$retire_arg" AQ_RETIRE_CALLS="$retire_calls" AGENTQ_REMOTE_PLATFORM=unix \
+    AGENTQ_HOST=smoke-host AGENTQ_CONFIG="$work/absent-config" \
+    "$pwsh_binary" -NoProfile -NonInteractive -File "$client_arg" remove --request "$retire_id" --confirm \
+    >"$work/retire-2.out" 2>"$work/retire-2.err" || status=$?
+if [ "$status" -ne 0 ]; then
+    printf 'ps-client: a valid remove --request exited %s, expected 0\n' "$status" >&2
+    head -3 "$work/retire-2.err" >&2 || true
+    failures=$((failures + 1))
+else
+    # The arguments are NOT literal in argv: both clients send a base64-encoded
+    # wrapper (so the remote command line stays short and quoting-free on
+    # Windows).  Decoding is the only honest check -- grepping the raw call
+    # would pass on any invocation at all, and it failed on the first draft for
+    # exactly that reason (measured 2026-12-09).
+    python3 - "$retire_calls" >"$work/retire-decoded" <<'RETIRE_DECODE'
+import base64, re, sys
+data = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+blobs = []
+for token in re.findall(r"[A-Za-z0-9+/=]{40,}", data):
+    try:
+        blobs.append(base64.b64decode(token + "=" * (-len(token) % 4)).decode("utf-8", "replace"))
+    except Exception:
+        pass
+print("\n".join(blobs))
+RETIRE_DECODE
+    # The client passes each argument single-quoted (`agentq_run 'remove'
+    # '--request' '<id>' '--confirm'`), so the assertion strips the quotes and
+    # then looks for the ordered sequence -- a client that dropped or reordered
+    # one of the four would still fail here.
+    tr -d "'" <"$work/retire-decoded" >"$work/retire-decoded.flat"
+    if ! grep -qF -- "remove --request $retire_id --confirm" "$work/retire-decoded.flat"; then
+        printf 'ps-client: remove --request was not forwarded verbatim; the decoded call carried no such argv\n' >&2
+        head -3 "$work/retire-decoded" >&2 || true
+        failures=$((failures + 1))
+    fi
+    # The server's answer must survive the client: a client that swallowed it
+    # would leave the caller unable to tell a retirement from a refusal.
+    if ! grep -qF '"retired":true' "$work/retire-2.out"; then
+        printf 'ps-client: the retirement answer did not reach stdout: %s\n' \
+            "$(head -2 "$work/retire-2.out" | tr '\n' '|')" >&2
+        failures=$((failures + 1))
+    fi
+fi
+
+# (3) a short id is refused locally, not forwarded.
+status=0
+AGENTQ_SSH="$retire_arg" AQ_RETIRE_CALLS="$retire_calls" AGENTQ_REMOTE_PLATFORM=unix \
+    AGENTQ_HOST=smoke-host AGENTQ_CONFIG="$work/absent-config" \
+    "$pwsh_binary" -NoProfile -NonInteractive -File "$client_arg" remove --request short --confirm \
+    >"$work/retire-3.out" 2>"$work/retire-3.err" || status=$?
+if [ "$status" -ne 2 ]; then
+    printf 'ps-client: remove --request with a short id exited %s, expected 2\n' "$status" >&2
+    failures=$((failures + 1))
+elif ! grep -qF 'request id must be 16-128' "$work/retire-3.err"; then
+    printf 'ps-client: a short --request id lacked the controlled message: %s\n' \
+        "$(head -2 "$work/retire-3.err" | tr '\n' '|')" >&2
+    failures=$((failures + 1))
+fi
+
 # --- an elapsed wait budget is the client's own exit 6 ----------------------
 # The contract says 6 is "the final state could not be confirmed", and both
 # clients produce exactly one 6 of their own: a `wait` whose local budget ran
