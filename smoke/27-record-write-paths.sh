@@ -321,6 +321,50 @@ assert_err_has r6 'state=prepared'
 assert_err_has r6 'retry submit'
 clear_runtime
 
+# A REGULAR FILE at the quarantine path is the sibling of the symlink case and
+# needs its own assertion: the type check refuses both, but a regression that
+# only special-cased symlinks would pass r4 and let `mkdir -p` fail with a raw
+# diagnostic here instead of the controlled deployment_state refusal.
+clear_runtime
+write_stub "$empty_tasks"
+put_record "$submit_id" adding null null
+rm -rf "$work/data/agentq-requests/.legacy-orphans"
+: > "$work/data/agentq-requests/.legacy-orphans"
+run_case r7 remove --request "$submit_id" --confirm
+assert_rc r7 2
+assert_err_has r7 'reason=deployment_state'
+assert_err_has r7 'invalid AgentQ request quarantine directory'
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r7: the record disappeared although the quarantine path was a plain file\n' >&2
+    failures=$((failures + 1))
+fi
+rm -f "$work/data/agentq-requests/.legacy-orphans"
+
+# An EXISTING retired copy for the same id must not be overwritten: a second
+# retirement of the same id (or a race between two callers) has to add nothing
+# and destroy nothing.  `ln` gives EEXIST; the pre-check gives the message.
+clear_runtime
+write_stub "$empty_tasks"
+put_record "$submit_id" adding null null
+mkdir -p "$work/data/agentq-requests/.legacy-orphans"
+printf '%s\n' '{"keep":"the earlier copy"}' > "$work/data/agentq-requests/.legacy-orphans/$submit_id.retired.json"
+run_case r8 remove --request "$submit_id" --confirm
+assert_rc r8 2
+assert_err_has r8 'already present for that id'
+cases=$((cases + 1))
+if ! grep -qF 'the earlier copy' "$work/data/agentq-requests/.legacy-orphans/$submit_id.retired.json" 2>/dev/null; then
+    printf 'write-paths r8: the earlier retired copy was overwritten\n' >&2
+    failures=$((failures + 1))
+fi
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r8: the record was retired despite a collision\n' >&2
+    failures=$((failures + 1))
+fi
+rm -rf "$work/data/agentq-requests/.legacy-orphans"
+clear_runtime
+
 # Retiring twice is not idempotent-by-design: the second call finds no record.
 run_case r2 remove --request "$submit_id" --confirm
 assert_rc r2 2

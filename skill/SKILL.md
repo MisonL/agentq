@@ -1,7 +1,7 @@
 ---
 name: agentq
 description: 将任意授权命令提交到已配置的远程主机并持久化跟踪进度、日志、结果、失败或取消。用户要求远程执行、后台执行、SSH 断线后继续、获取目标机任务进度或结果时使用；用户需要人类交互 SSH 会话保活和重连时使用随 Skill 提供的 sshp。本地调用端覆盖 Windows CMD、PowerShell、Git Bash 与 POSIX sh、bash、zsh；目标机支持 Windows、WSL、Linux、macOS；不在目标机运行 Codex。
-version: 0.1.84
+version: 0.1.85
 ---
 
 # AgentQ Remote Queue
@@ -28,7 +28,7 @@ version: 0.1.84
 
 3. 从 `submit` 返回 JSON 取出任务 ID 和请求 ID。耗时任务轮询 `status --summary`（全队列）或 `status --task N`（单任务）与 `logs N --tail 200`；队列可串行或有限并发，不能假设任务立刻开始。`wait N --timeout 120` 给等待一个预算，避免无限阻塞。
 4. 完成后执行 `wait N`。仅当退出码为 0 且结果为 `"Success"` 时报告成功；退出码 `1` 表示任务终态为 Failed（wait 已成功送达）；若结果非成功且 `task.agentq.cancellation_requested_at` 存在，报告取消；否则读取 `logs N` 并报告失败。`wait` 以 `6` 退出且 stderr 带 `wait budget ... elapsed` 时是**预算耗尽**，任务可能仍在跑——改用 `status --task N` 继续观察。
-5. 用户明确要求停止时才调用 `cancel N`。任务已结束、日志也不再需要时调用 `remove N`；要清理同一标签的全部任务时用 `remove --label <l> --confirm`（输出数组如实标注每一项）。**`pueue add` 失败会让记录停在 `adding`（没有 task id）**：重试 `lookup` 仍答 4、`remove N`/`cancel N` 都用不上——确认 Pueue 里没有该请求的任务后，用 `remove --request <request-id> --confirm` 把记录移进 records 目录下的 `.legacy-orphans/`（字节完整保留），该 request id 随即可复用；Pueue 报出任务时服务端拒绝并让你改走 `remove N`
+5. 用户明确要求停止时才调用 `cancel N`。任务已结束、日志也不再需要时调用 `remove N`；要清理同一标签的全部任务时用 `remove --label <l> --confirm`（输出数组如实标注每一项）。**`pueue add` 失败会让记录停在 `adding`（没有 task id）**：重试 `lookup` 仍答 4、`remove N`/`cancel N` 都用不上——确认 Pueue 里没有该请求的任务后，用 `remove --request <request-id> --confirm` 把记录移进 records 目录下的 `.legacy-orphans/`（字节完整保留），该 request id 随即可复用（同 id 重试只适合「命令完全一样、当时只是没入队」；要换命令请用新的 request id，否则恢复分支会把晚出现的那个旧任务接管过来）；Pueue 报出任务时服务端拒绝并让你改走 `remove N`
 
 ## 命令面
 
@@ -46,7 +46,7 @@ agentq [--host <ssh-host>] doctor [--full]
 agentq --version
 ```
 
-`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.84`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
+`--version` 是**纯本地**的：不连 SSH、不探平台、不读配置，直接打印 `<程序名> <版本>`（实测 `agentq 0.1.85`），两份客户端输出逐字一致（2026-10-21 对齐过——此前 POSIX 打印 `agentq`、Windows 打印 `agentq.ps1`，脚本得按平台特判）。它报告的是**客户端**的版本常量；**服务端**的版本从 `doctor` 的 `agentq=` 行读，两者是两次独立部署、刻意不做协商（`docs/PLAN.md` B2）。`sshp` 没有这个旗标。
 
 ## 退出码
 
