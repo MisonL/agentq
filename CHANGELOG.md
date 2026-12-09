@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.82](https://github.com/MisonL/agentq/releases/tag/v0.1.82)**（2026-12-09）— 新增 `remove --request <id> --confirm`：`pueue add` 失败后卡在 `adding` 的记录终于有了显式退役出口，不用再手改 `~/.agentq/requests/`。
 - **[v0.1.81](https://github.com/MisonL/agentq/releases/tag/v0.1.81)**（2026-12-08）— 被打断时清理不再指控自己已经删掉的文件；诊断里那三条 `refusing to remove an unsafe …` 消失。
 - **[v0.1.80](https://github.com/MisonL/agentq/releases/tag/v0.1.80)**（2026-12-07）— tombstone 保留期按 30 天真的生效；日志窗口读不出来时明确拒绝，不再当成 0 字节放行；CI 的 macOS 作业从 1 个检查扩到 6 个。
 - **[v0.1.79](https://github.com/MisonL/agentq/releases/tag/v0.1.79)**（2026-12-07）— `PATH` 里不可执行的 `ssh` 现在退 `2` 并点名，不再退 126/127 且把责任推给远端。
@@ -108,6 +109,9 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
+
+2026-12-09  **给卡在 `adding` 的记录一条出口**。`pueue add` 失败会在记录写完之后发生，记录停在 `adding` 且**没有 task id**：`lookup` 按 label 重查 Pueue（任务真出现了就会被接管），没有任务时永远答 `4`；`remove` 要 task id、`cancel` 要运行中的任务，两者都用不上——此前唯一的解法是手工翻 `~/.agentq/requests/`。新增 `remove --request <request-id> --confirm`：服务端先按 `agentq:<id>` 问 Pueue，**报出任务就拒绝**并让你改走 `remove <task-id>`、问不清退 `4`；确认无任务后把记录**移动**（字节完整）到 records 目录下的 `.legacy-orphans/<id>.retired.json`（prune 不碰那里，证据留着），响应 `{"request_id": …, "retired": true}`，该 request id 随即可复用。两份客户端同步支持，`--confirm` 与服务端双检。**刻意不做自动 TTL 回收**：`adding` 的语义是「不知道是否已入队」，自动归档在慢网/大集群上会误判，重复执行远端命令比废掉一个 id 昂贵得多。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/27` 190 例（+8，旧服务端 `expected exit 0, got 2` 全红）
 
 2026-12-08  **被打断时的清理不再自相矛盾**。信号 trap 跑一次 `cleanup_client_runtime`，EXIT trap 再跑一次；第一次已经把客户端的临时**目录**删了，第二次那几个删除函数拿到的路径父目录已不存在，安全检查（要求父目录安全）于是判「unsafe」并各打一行——实测每次被 TERM/INT/HUP 打断都稳定输出 3 条 `refusing to remove an unsafe …`，而实际什么都没留下（rc=130）。现在 7 个删除函数把「路径不存在」当「无事可做」返回 0；**存在但确实不安全**的路径仍然拒绝（`smoke/05` 钉那个方向），空路径仍返回 2（那是编程错误，不能静默）。顺带核过一条旧结论：`agentq` 的平台探针**已经**可被定向 TERM 立刻打断（实测 `alive_at_term=yes`, rc=130, 0s），那一轮记的 P1 是过期条目。
   |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/28` 12 例（三个信号各一批新断言，旧实现 3 红）、`smoke/05` 126 例

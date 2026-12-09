@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.81"
+$script:ClientVersion = "0.1.82"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -4157,6 +4157,24 @@ switch ($operation) {
     }
     "remove" {
         $remaining = $arguments.Count - $position
+        if ($remaining -ge 1 -and $arguments[$position] -eq "--request") {
+            # Retire a request record stuck in `adding` (0.1.82).  Takes a
+            # REQUEST id, not a task id: the record never got one.  Same
+            # --confirm discipline as --label; the server still refuses unless
+            # Pueue reports NO task for this request's label.
+            if ($remaining -ne 3) {
+                Stop-AgentQ "remove --request requires exactly a request id and --confirm"
+            }
+            if ($arguments[$position + 2] -ne "--confirm") {
+                Stop-AgentQ "remove --request requires --confirm: retiring a record is irreversible from the queue side"
+            }
+            if (!(Test-RequestId -Value $arguments[$position + 1])) {
+                Stop-AgentQ "request id must be 16-128 ASCII letters, numbers, dots, underscores or dashes"
+            }
+            Initialize-ClientTransport
+            $invocation = New-RemoteInvocation -Arguments @("remove", "--request", $arguments[$position + 1], "--confirm")
+            exit (Invoke-Mutation -OperationName "remove" -Invocation $invocation -ResponseProfile "remote-mutation")
+        }
         if ($remaining -eq 3 -and $arguments[$position] -eq "--label") {
             # Batch removal by user label.  --confirm is mandatory: a batch
             # deletion must be explicitly acknowledged, locally AND on the
@@ -4178,7 +4196,7 @@ switch ($operation) {
             Stop-AgentQ "remove --label requires --confirm: a batch removal must be explicitly acknowledged"
         }
         if ($remaining -ne 1) {
-            Stop-AgentQ "remove requires one task id, or --label <label> --confirm"
+            Stop-AgentQ "remove requires one task id, or --label <label> --confirm, or --request <id> --confirm"
         }
         if (!(Test-TaskId -Value $arguments[$position])) {
             Stop-AgentQ "task id must be a non-negative integer"

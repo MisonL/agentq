@@ -35,7 +35,7 @@ wait_timeout=${AGENTQ_WAIT_TIMEOUT:-}
 # Kept in step with the four version constants smoke/01 pins (POSIX installer,
 # Windows installer, server asset, README); the client carries its own copy
 # because --version must answer without an SSH round trip.
-agentq_client_version='0.1.81'
+agentq_client_version='0.1.82'
 # --stdin-script's payload must fit in ONE argv element on the target.  Linux
 # caps a single argument at MAX_ARG_STRLEN (131072), and the unix bound keeps a
 # safety margin under it.
@@ -5304,7 +5304,22 @@ case "$operation" in
     remove)
         remove_option_1=$(printf '%s' "${1:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
         remove_option_3=$(printf '%s' "${3:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-        if [ "$#" -eq 3 ] && [ "$remove_option_1" = '--label' ]; then
+        if [ "$remove_option_1" = '--request' ]; then
+            # Retire a request record stuck in `adding` (0.1.82).  Same
+            # --confirm discipline as --label: this is a permanent retirement,
+            # and the server refuses unless Pueue reports NO task for the label.
+            [ "$#" -eq 3 ] ||
+                fail 'remove --request requires exactly a request id and --confirm'
+            [ "$remove_option_3" = '--confirm' ] ||
+                fail 'remove --request requires --confirm: retiring a record is irreversible from the queue side'
+            is_request_id "$2" ||
+                fail 'request id must be 16-128 ASCII letters, numbers, dots, underscores or dashes'
+            initialize_remote_invocation
+            append_arg remove
+            append_arg --request
+            append_arg "$2"
+            append_arg --confirm
+        elif [ "$#" -eq 3 ] && [ "$remove_option_1" = '--label' ]; then
             [ "$remove_option_3" = '--confirm' ] || fail 'remove --label requires --confirm: a batch removal must be explicitly acknowledged'
             [ -n "$2" ] || fail 'remove --label requires a non-empty label'
             case "$2" in
@@ -5316,8 +5331,14 @@ case "$operation" in
             [ "$#" -eq 1 ] || fail 'remove requires one task id, or --label <label> --confirm'
             is_task_id "$1" || fail 'task id must be a non-negative integer'
         fi
+        # The --request branch above already forwarded itself.  Written as an
+        # if/elif chain, NOT `[ … ] && return`: under `set -e` a false test as a
+        # standalone `&&` list is a failure that aborts the client, and `return`
+        # is only legal here if this case lives in a function.
         initialize_remote_invocation
-        if [ "$#" -eq 3 ] && [ "$remove_option_1" = '--label' ]; then
+        if [ "$remove_option_1" = '--request' ]; then
+            :
+        elif [ "$#" -eq 3 ] && [ "$remove_option_1" = '--label' ]; then
             append_arg remove
             append_arg --label
             append_arg "$2"

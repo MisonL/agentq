@@ -231,6 +231,45 @@ assert_rc s3 4
 assert_json s3 '.state == "ambiguous"'
 assert_err_has s3 'refusing to enqueue it again'
 
+# S3-bis. `remove --request <id> --confirm` is the documented exit for a record
+#     stuck in `adding`.  The caller asserts Pueue has no task for the label; the
+#     server still refuses when one is visible, and without --confirm.  The
+#     record is MOVED, bytes intact, into the records quarantine -- not deleted:
+#     it is the only evidence of what was attempted -- and the request id becomes
+#     usable again, which is the point (nothing was queued).
+clear_runtime
+write_stub "$empty_tasks"
+put_record "$submit_id" adding null null
+run_case r1 remove --request "$submit_id" --confirm
+assert_rc r1 0
+assert_json r1 '.retired == true and .request_id == "'"$submit_id"'"'
+cases=$((cases + 1))
+if [ -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r1: the retired record is still in the records directory\n' >&2
+    failures=$((failures + 1))
+fi
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/.legacy-orphans/$submit_id.retired.json" ]; then
+    printf 'write-paths r1: the retired record was not preserved in the quarantine directory\n' >&2
+    failures=$((failures + 1))
+fi
+# Retiring twice is not idempotent-by-design: the second call finds no record.
+run_case r2 remove --request "$submit_id" --confirm
+assert_rc r2 2
+assert_reason r2
+# Without --confirm nothing is touched.
+put_record "$submit_id" adding null null
+run_case r3 remove --request "$submit_id"
+assert_rc r3 2
+cases=$((cases + 1))
+if [ ! -e "$work/data/agentq-requests/$submit_id.json" ]; then
+    printf 'write-paths r3: remove --request without --confirm retired the record anyway\n' >&2
+    failures=$((failures + 1))
+fi
+find "$work/data/agentq-requests/.legacy-orphans" -mindepth 1 -delete 2>/dev/null
+find "$work/data/agentq-requests" -maxdepth 1 -name '*.json' -delete
+clear_runtime
+
 # S4. A fresh id with `pueue add` returning an id Pueue cannot then render:
 #     exit 4, never a fabricated success.
 clear_runtime

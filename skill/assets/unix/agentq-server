@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.81'
+agentq_version='0.1.82'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -334,7 +334,7 @@ Usage:
   $program logs <task-id> [--tail <line-count|all>]
   $program cancel <task-id>
   $program wait <task-id>
-  $program remove <task-id> | --label <label> --confirm
+  $program remove <task-id> | --label <label> --confirm | --request <request-id> --confirm
   $program doctor [--full]
 EOF
 }
@@ -8353,6 +8353,84 @@ reconcile_vanished_task_removal() {
     jq -cn --argjson task_id "$task_id" '{task_id: $task_id, removed: true, recovered: true}'
 }
 
+# `remove --request <id> --confirm`: retire a request record stuck in `adding`.
+#
+# WHY this exists: `pueue add` can fail AFTER the record was written, leaving it
+# in `adding` with NO task id.  Nothing can decide from the outside whether Pueue
+# accepted the command, so it is never retired automatically -- a re-queue would
+# run the remote command twice.  Until 0.1.82 the only exit was editing
+# `~/.agentq/requests/` by hand: `lookup` re-queries Pueue by label (so it adopts
+# a task that DID appear) and answers 4 forever when none did, `remove` needs a
+# task id this record never got, and `cancel` needs a running task.
+#
+# WHAT the caller asserts: that no task exists.  The server still refuses when
+# Pueue reports a task for this request's label -- then `remove <task-id>` is the
+# right call -- and when the record is not in `adding`.
+#
+# WHERE the record goes: `<records>/.legacy-orphans/<id>.retired.json`, bytes
+# intact.  Nothing scans that subdirectory and the prune never reaches it (the
+# same convention the legacy-id quarantine uses), so the evidence survives and
+# the move is reversible by hand.  The request id becomes usable again, which is
+# the point: it was never queued.
+retire_adding_request() {
+    local request_id=$1
+    local record_file
+    local record_body
+    local record_read_status
+    local record_state
+    local found_task
+    local found_status
+    local found_id
+    local quarantine_directory
+    local target
+
+    record_file=$(request_record_path "$request_id") || return $?
+    record_read_status=0
+    record_body=$(read_request_record "$request_id") || record_read_status=$?
+    case "$record_read_status" in
+    0) : ;;
+    1) fail "no AgentQ request record for that id: $request_id" ;;
+    *) fail "cannot read the AgentQ request record for that id: $request_id" ;;
+    esac
+    record_state=$(jq -r '.state // ""' <<<"$record_body") ||
+        fail "cannot read the state of the AgentQ request record: $request_id"
+    [ "$record_state" = 'adding' ] ||
+        fail "the AgentQ request record is not stuck in adding (state=${record_state:-unknown}); use remove <task-id>"
+
+    found_status=0
+    found_task=$(find_request_task "agentq:$request_id") || found_status=$?
+    case "$found_status" in
+    0)
+        found_id=$(jq -r '.id' <<<"$found_task") || found_id=''
+        fail "Pueue reports task ${found_id:-?} for this request; use remove ${found_id:-<task-id>}"
+        ;;
+    1) : ;;
+    *)
+        # Pueue answered ambiguously (4) or could not be read: the ONE question
+        # this command exists to answer is unanswered, and a wrong answer burns
+        # a request id that may well have been queued.
+        printf '%s: cannot tell whether Pueue was given this request; refusing to retire it: %s\n' \
+            "$program" "$request_id" >&2
+        return 4
+        ;;
+    esac
+
+    quarantine_directory="$request_directory/.legacy-orphans"
+    target="$quarantine_directory/$request_id.retired.json"
+    (umask 077; mkdir -p "$quarantine_directory") ||
+        fail "cannot create the AgentQ request quarantine directory: $quarantine_directory"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        fail "an AgentQ retired request record is already present for that id: $target"
+    fi
+    if ! mv -- "$record_file" "$target"; then
+        fail "cannot move the AgentQ request record into the quarantine directory: $request_id"
+    fi
+    if [ -e "$record_file" ] || [ -L "$record_file" ]; then
+        fail "the AgentQ request record remained after retiring it: $request_id"
+    fi
+    jq -cn --arg request_id "$request_id" '{request_id: $request_id, retired: true}'
+}
+
 remove_task() {
     local task_id=$1
     local removable_task
@@ -8531,7 +8609,16 @@ main() {
             with_operation_lock wait_for_task "$task_id"
             ;;
         remove)
-            if [ "$#" -ge 2 ] && [ "$2" = '--label' ]; then
+            if [ "$#" -ge 2 ] && [ "$2" = '--request' ]; then
+                # Retiring a stuck `adding` record.  Separated from the id form
+                # on purpose: this takes a REQUEST id (the record never got a
+                # task id) and is the only `remove` that touches no task at all.
+                [ "$#" -eq 4 ] || fail 'remove --request requires exactly a request id and --confirm'
+                [ "$4" = '--confirm' ] ||
+                    fail 'remove --request requires --confirm: retiring a record is irreversible from the queue side'
+                is_request_id "$3" || fail 'request id is not valid'
+                with_operation_lock retire_adding_request "$3"
+            elif [ "$#" -ge 2 ] && [ "$2" = '--label' ]; then
                 [ "$#" -eq 4 ] || fail 'remove --label requires exactly a label and --confirm'
                 [ "$4" = '--confirm' ] || fail 'remove --label requires --confirm: a batch removal must be explicitly acknowledged'
                 [ -n "$3" ] || fail 'remove --label requires a non-empty label'

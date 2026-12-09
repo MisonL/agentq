@@ -1925,3 +1925,34 @@ PS 清单判成「缺失」、把我的五个名字判成「多余」，`smoke/0
 `alive_at_term=yes rc=130 elapsed=0s`，无残留。`run_platform_probe` 早已是
 「后台 ssh + `wait` 轮询」形态，且没有被 `$( )` 包住——那条记录是重构成形之前的。
 **结论修正写在这里，不改历史条目。**
+
+### 2026-12-09 `pueue add` 失败后的死路（P2，已修：显式退役开关）
+
+**症状**：`pueue add` 失败时记录已经写好了，停在 `adding`、没有 `task_id`。之后
+`lookup <request-id>` 按 label 重查 Pueue（任务真出现了会被接管），没有任务时**永远答 4**；
+`remove` 要 task id、`cancel` 要运行中的任务——两者都用不上。唯一的解法是手工翻
+`~/.agentq/requests/` 改文件。
+
+**为什么不能自动回滚到 `prepared`**：`adding` 的语义是「**不知道**是否已入队」。自动回滚让
+重试可以重新入队，那样远端命令可能**执行两次**——比废掉一个 request id 昂贵得多。
+
+**为什么不做 TTL 自动回收**（另一个候选）：阈值只能拍脑袋，慢网/大集群上会把「其实已入队、
+只是还没出现在 status 里」的记录归档掉，同样造成重复执行。
+
+**选定的做法（A）**：`remove --request <request-id> --confirm`。
+
+- 服务端先按 `agentq:<request-id>` 问 Pueue：**报出任务 → 退 2**，消息里给出任务 id，让调用方
+  改走 `remove <task-id>`；**问不清（Pueue 答不上来/歧义）→ 退 4**，因为这条命令存在的意义
+  就是把那个问题答掉，答不掉就不能动。
+- 确认无任务 → 把记录**移动**到 `~/.agentq/requests/.legacy-orphans/<request-id>.retired.json`，
+  字节完整。该子目录没有任何扫描会碰（`legacy` 隔离一直用它），prune 也到不了，所以证据留着、
+  可以手工还原；request id 随即可再次 `submit`——本来就没入队。
+- 非 `adding` 记录退 2；漏 `--confirm` 退 2（两份客户端与服务端三处都查）。
+
+**为什么不复用 tombstone**：tombstone 以 **task id** 为键，而这条记录从来没有 task id；
+硬塞一个 `task_id: 0`/`null` 会污染 tombstone 的 schema 校验（`smoke/18` 钉着那个形状）。
+
+**取证**：`smoke/27` 新增 r1/r2/r3（退役成功 + 记录离位 + 保留件在隔离区；二次退役退 2；
+缺 `--confirm` 不动记录），旧服务端 4 红（`expected exit 0, got 2`、`.retired` 缺失、记录仍在、
+保留件不存在）。客户端侧只做了参数转发，`smoke/05`/`12` 的既有用例覆盖它们的校验；
+**Windows PowerShell 5.1 真机未验**（无 Windows），PS 侧仅 `pwsh` 解析通过。
