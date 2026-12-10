@@ -32,8 +32,20 @@ const PROGRAM = 'verify-pack';
 // this check reported bin/agentq-skill.js as an unexpected file, i.e. the check
 // was wrong about npm and the tarball was right.  Derived from package.json so
 // renaming the bin cannot silently exempt a stale entry.
+function indexBlob(root, relative) {
+  try {
+    return execFileSync('git', ['cat-file', 'blob', ':' + relative], { cwd: root, encoding: 'utf8' });
+  } catch (error) {
+    fail('the index has no ' + relative + '; commit it before verifying the pack');
+  }
+}
+
 function alwaysIncluded(root) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  // The INDEX copy, not the working tree.  Deriving this list from a dirty
+  // manifest let it whitelist whatever it liked: `"bin": {"x": "evil.sh"}` plus
+  // an untracked evil.sh was packed, exempted by this very list, and never
+  // compared against anything (measured by a review 2026-12-10).
+  const manifest = JSON.parse(indexBlob(root, 'package.json'));
   const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin || {});
   return ['package.json', 'README.md', 'LICENSE', ...bins.map((entry) => String(entry).replace(/^\.\//, ''))];
 }
@@ -135,8 +147,17 @@ function main() {
       .split('\n')
       .filter((line) => line.length > 0)
   ).sort();
-  if (repoFiles.length < 20) {
-    abort('the repository enumeration found only ' + repoFiles.length + ' files under skill/');
+  // Exactly the deploy unit.  A `< 20` floor let ten files disappear: the index
+  // and the tarball then agreed on the smaller set, every byte matched, and the
+  // guard still passed (measured by a review 2026-12-10).  This number is the
+  // deploy unit from AGENTS.md and is pinned the same way in smoke/01; adding a
+  // file to skill/ is a deliberate act that has to touch this line.
+  const EXPECTED_DEPLOY_UNIT = 30;
+  if (repoFiles.length !== EXPECTED_DEPLOY_UNIT) {
+    abort(
+      'the repository holds ' + repoFiles.length + ' files under skill/, but the deploy unit is ' +
+      EXPECTED_DEPLOY_UNIT + '; if that is deliberate, pin the new number here'
+    );
   }
   const packedFiles = walk(packageRoot, '', [])
     .filter((file) => file === 'skill' || file.startsWith('skill/'))
@@ -286,10 +307,19 @@ function main() {
       .split('\n')
       .filter((line) => line.length > 0)
       .map((line) => {
-        const [mode, , , file] = line.split(/\s+/);
-        return [file, mode === '100755' ? 0o755 : 0o644];
+        const match = /^(\d+) [0-9a-f]+ (\d)\t(.*)$/.exec(line);
+        if (!match) {
+          fail('cannot parse a `git ls-files -s` record: ' + line);
+        }
+        return [match[3], match[1] === '100755' ? 0o755 : 0o644];
       })
   );
+  if (indexModes.size !== repoFiles.length) {
+    fail(
+      'the mode table covers ' + indexModes.size + ' files but the file set has ' +
+      repoFiles.length + '; a path with a space would silently skip its mode check'
+    );
+  }
   let modesCompared = 0;
   for (const [file, mode] of indexModes) {
     const extracted = path.join(packageRoot, file);

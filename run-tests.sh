@@ -294,15 +294,26 @@ elapsed=$(( $(date +%s) - start ))
 # summary line rather than in a note underneath it, where it was easy to scroll
 # past.  The exit code stays 0: skipping is a property of the environment, not a
 # failure of the code under test.
+# NCOV joins the verdict line only when it is non-zero, and the wording says what
+# it means.  It used to appear ONLY on the separate `NOT-covered:` line below, so
+# a run whose real checks all passed but whose sub-parts were never verified
+# printed `PASS checks: 35 ran, 0 skipped, 0 partial, 0 failed` -- byte-identical
+# to a complete run (found by a review 2026-12-10).  The `checks:` shape is what
+# every gate greps, so the extra clause is appended rather than inserted, and it
+# is absent on platforms where nothing is NOT-covered.
+notcovered_clause=''
+if [ "$notcovered" -ne 0 ]; then
+    notcovered_clause=", $notcovered notcovered"
+fi
 verdict=$([ "$failures" -eq 0 ] && echo PASS || echo FAIL)
 if [ "$skipped" -ne 0 ] || [ "$partial" -ne 0 ]; then
-    printf '\n%s checks: %s ran, %s skipped, %s partial, %s failed (%ss)\n' \
-        "$verdict" "$ran" "$skipped" "$partial" "$failures" "$elapsed"
+    printf '\n%s checks: %s ran, %s skipped, %s partial, %s failed%s (%ss)\n' \
+        "$verdict" "$ran" "$skipped" "$partial" "$failures" "$notcovered_clause" "$elapsed"
     printf '%s\n' "NOT A FULL PASS: $skipped check(s) skipped and $partial check(s) only partially verified."
     printf '%s\n' 'Set AGENTQ_SMOKE_HOME to a runtime containing pueue to run them (see docs/verification-status.md).'
 else
-    printf '\n%s checks: %s ran, %s skipped, %s partial, %s failed (%ss)\n' \
-        "$verdict" "$ran" "$skipped" "$partial" "$failures" "$elapsed"
+    printf '\n%s checks: %s ran, %s skipped, %s partial, %s failed%s (%ss)\n' \
+        "$verdict" "$ran" "$skipped" "$partial" "$failures" "$notcovered_clause" "$elapsed"
 fi
 # Platform-expected NOT-covered, reported on its own line so the `checks:` line
 # above keeps the exact shape every gate greps for.  This line is what CI pins:

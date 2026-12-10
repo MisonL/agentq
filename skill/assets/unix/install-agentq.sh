@@ -4,7 +4,7 @@ set -eu
 
 program=${0##*/}
 release_version='4.0.4'
-agentq_version='0.1.88'
+agentq_version='0.1.89'
 asset_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME is required for a real install, but NOT for `--help`: answering a
 # help request must not depend on it.  Measured 2026-11-22 (Codex review P2):
@@ -519,7 +519,12 @@ installer_directory_is_safe() {
 installer_tree_is_safe() {
     installer_tree_path=$1
     installer_directory_is_safe "$installer_tree_path" || return 1
-    installer_tree_link=$(find "$installer_tree_path" -type l -print -quit)
+    # A find that cannot descend prints nothing, and an empty result reads as
+    # "this tree has no symlinks" -- the same fail-open shape the crash-leftover
+    # scan below already guards with `|| crash_scan_failed=true` (found by a
+    # review 2026-12-10).  An unreadable subtree must refuse, not pass.
+    installer_tree_link=$(find "$installer_tree_path" -type l -print -quit) ||
+        return 1
     [ -z "$installer_tree_link" ]
 }
 
@@ -2236,13 +2241,15 @@ replace_service_file() {
                 fail "failed to move the previous AgentQ service definition into its backup"
             fi
         fi
+        # Same ordering rule as the wrapper above: the move is done, so the
+        # backup flag has to be set before anything else can fail.
+        previous_service=true
         if ! installer_existing_regular_file_is_safe "$service_backup" ||
             ! installer_path_is_absent "$service_destination"; then
             fail "service backup move identity check failed"
         fi
         service_backup_identity=$(installer_file_identity "$service_backup") ||
             fail "failed to inspect AgentQ service backup: $service_backup"
-        previous_service=true
     fi
 
     service_temporary=$(create_installer_temporary_file "$service_parent_directory" '.agentq-service' \
@@ -2384,13 +2391,20 @@ replace_wrapper() {
             fi
             fail "failed to move the previous AgentQ wrapper into its backup"
         fi
+        # BEFORE the identity check, not after it.  The move already happened, so
+        # the only copy of the old wrapper is now the backup; if the check below
+        # fails with this flag still false, the rollback skips the restore and
+        # the exit cleanup deletes the backup -- i.e. a failed install would
+        # destroy the file it was supposed to put back (found by a review
+        # 2026-12-10, same shape as the root swap's "set this BEFORE recording
+        # the identity" comment below).
+        previous_wrapper=true
         if ! installer_existing_regular_file_is_safe "$wrapper_backup" ||
             ! installer_path_is_absent "$wrapper_destination"; then
             fail "wrapper backup move identity check failed"
         fi
         wrapper_backup_identity=$(installer_file_identity "$wrapper_backup") ||
             fail "failed to inspect AgentQ wrapper backup: $wrapper_backup"
-        previous_wrapper=true
     fi
 
     wrapper_temporary=$(create_installer_temporary_file "$wrapper_parent_directory" '.agentq-wrapper') ||
@@ -2576,7 +2590,13 @@ copy_existing_data() {
     [ -d "$agentq_home/data" ] || return 0
     require_installer_tree "$agentq_home/data" 'existing AgentQ data tree'
     require_installer_tree "$stage_home/data" 'staging data tree'
-    cp -R "$agentq_home/data/." "$stage_home/data/"
+    # Wrapped, like every other failure on this path.  Unwrapped, a full disk
+    # here exits with cp's own status (1) and cp's own stderr, while the
+    # installer's contract is exit 2 with an `installer:` prefix -- and the
+    # daemon is already stopped at this point, so the caller has no way to tell
+    # an installer failure from anything else (found by a review 2026-12-10).
+    cp -R "$agentq_home/data/." "$stage_home/data/" ||
+        fail "failed to copy the existing AgentQ data into the staging tree"
     require_installer_tree "$stage_home/data" 'staging data tree'
 }
 

@@ -114,6 +114,20 @@ if ! cmp -s "$dest/assets/unix/agentq-server" "$dest/assets/windows-git-bash/age
     failures=$((failures + 1))
 fi
 
+# --- 1b. --version answers the manifest, not a second copy ----------------
+# `--version` is the flag an npm user types right after install, and it used to
+# exit 2 with "unknown argument".  The assertion deliberately compares against
+# package.json rather than a literal: a literal would be a tenth place to forget
+# on the next bump, and would keep passing while the manifest moved on.
+cases=$((cases + 1))
+manifest_version=$(node -e 'process.stdout.write(require("./package.json").version)') \
+    || manifest_version=''
+copier_version=$(node "$copier" --version 2>"$work/version.err") || copier_version=''
+if [ -z "$manifest_version" ] || [ "$copier_version" != "agentq-skill $manifest_version" ]; then
+    note "--version answered [$copier_version], package.json says [$manifest_version]: $(head -1 "$work/version.err")"
+    failures=$((failures + 1))
+fi
+
 # --- 2. --check on the fresh install is clean ------------------------------
 cases=$((cases + 1))
 state=0

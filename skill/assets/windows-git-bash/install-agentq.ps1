@@ -32,7 +32,7 @@ $expectedClientHash = "28b0756d54ec16ce13d78b251d086aa62e0057089cb27f793cd649f97
 $expectedDaemonHash = "aafa05e2f26cda9aff3eeb9be261e8f9f67752d1e9bb7fbcb47318e35c52ab1d"
 $releaseVersion = "4.0.4"
 $releaseBaseUrl = "https://github.com/Nukesor/pueue/releases/download/v$releaseVersion"
-$agentqVersion = "0.1.88"
+$agentqVersion = "0.1.89"
 $clientAssetName = "pueue-x86_64-pc-windows-msvc.exe"
 $daemonAssetName = "pueued-x86_64-pc-windows-msvc.exe"
 $gitBashPath = $null
@@ -2649,10 +2649,21 @@ function Test-LockOwnedByCurrentProcess {
     return $metadata.Identity -eq $currentIdentity
 }
 
+# This runs from a `finally`, i.e. AFTER the success payload has been written to
+# stdout.  It used to `throw`, so an install that had already printed
+# `updated_atomically: true` still exited 2 -- the caller received a success
+# document and a failure code, and the real failure (if any) was replaced by a
+# cleanup message.  A lock that cannot be removed is a real problem, but it must
+# not rewrite the verdict of what already happened: report it on stderr and let
+# the recorded failure stand.  Refusing to clear the flag is deliberate -- the
+# next run's stale-lock recovery checks ownership, not this boolean.
 function Release-MaintenanceLock {
     if ($script:maintenanceLockHeld -and (Test-NonReparseLockPath -Path $maintenanceLockDirectory) -and (Test-LockOwnedByCurrentProcess -Path $maintenanceLockDirectory)) {
         if (!(Remove-AgentQInstallerTemporaryFile -Path $maintenanceLockDirectory -Description "AgentQ maintenance lock")) {
-            throw "failed to remove AgentQ maintenance lock: $maintenanceLockDirectory"
+            [Console]::Error.WriteLine(
+                "AgentQ maintenance lock could not be removed: $maintenanceLockDirectory (it will be recovered as stale by the next run)"
+            )
+            return
         }
     }
     $script:maintenanceLockHeld = $false

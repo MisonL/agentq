@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.88'
+agentq_version='0.1.89'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -5006,14 +5006,27 @@ acquire_request_lock() {
         [ ! -L "$candidate" ] || fail "invalid AgentQ request lock path: $candidate"
         if read_lock_metadata "$candidate/pid"; then
             if process_is_confirmed_dead "$lock_pid" "$lock_identity"; then
-                if ! remove_stale_lock "$candidate" request "$lock_pid" "$lock_identity"; then
-                    fail "cannot recover stale AgentQ request lock: $candidate"
+                # rc=2 covers two different things here: an unsafe path (a real
+                # failure) and "another recoverer moved the lock first" (benign,
+                # retry).  The operation lock one screen up already splits them;
+                # collapsing them reported a losing race as protocol_error, whose
+                # documented meaning is "change the arguments, do not retry".
+                if remove_stale_lock "$candidate" request "$lock_pid" "$lock_identity"; then
+                    :
+                else
+                    request_lock_recovery_status=$?
+                    [ "$request_lock_recovery_status" -eq 2 ] ||
+                        fail "cannot recover stale AgentQ request lock: $candidate"
                 fi
                 continue
             fi
         elif lock_directory_is_stale_unowned "$candidate"; then
-            if ! remove_stale_lock "$candidate" request '' '' true; then
-                fail "cannot recover unowned AgentQ request lock: $candidate"
+            if remove_stale_lock "$candidate" request '' '' true; then
+                :
+            else
+                request_lock_recovery_status=$?
+                [ "$request_lock_recovery_status" -eq 2 ] ||
+                    fail "cannot recover unowned AgentQ request lock: $candidate"
             fi
             continue
         fi
@@ -8299,8 +8312,18 @@ reconcile_vanished_task_removal() {
         candidate_id=${candidate_id%.json}
         candidate_status=0
         candidate=$(read_request_record "$candidate_id" 2>/dev/null) || candidate_status=$?
-        [ "$candidate_status" -eq 0 ] ||
-            fail "cannot read the AgentQ request record while reconciling a removal: ${task_id-}"
+        # rc=1 is GONE, not "cannot read": the glob ran once, and a record can be
+        # archived by a lock-free reader's repair between the glob and this read.
+        # Collapsing 1 into the failure arm made a plain `remove` answer exit 2
+        # `reason=protocol_error` -- "change the arguments" -- for a race that
+        # only needs a retry, and left the following empty-check unreachable
+        # (found by a review 2026-12-10; this file already splits 1 from other
+        # statuses at five other readers).
+        case "$candidate_status" in
+            0) ;;
+            1) continue ;;
+            *) fail "cannot read the AgentQ request record while reconciling a removal: ${task_id-}" ;;
+        esac
         [ -n "$candidate" ] || continue
         jq -e --argjson task_id "$task_id" '.task_id == $task_id' <<<"$candidate" >/dev/null 2>&1 ||
             continue

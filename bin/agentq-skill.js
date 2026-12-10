@@ -60,9 +60,22 @@ function destinationPath(destination, packagedFile) {
   return path.join(destination, packagedFile.slice(SKILL_PREFIX.length));
 }
 
+// The version is READ from the package manifest rather than repeated here: the
+// repository already keeps the version in nine places, and npm users type
+// `--version` about as often as `--help`.  A tenth hand-maintained copy would
+// be one more place to forget on the next bump.
+function packageVersion() {
+  const manifest = path.join(__dirname, '..', 'package.json');
+  const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  if (typeof parsed.version !== 'string' || parsed.version === '') {
+    fail('package.json carries no version');
+  }
+  return parsed.version;
+}
+
 function usage(out) {
   const lines = [
-    'Usage: agentq-skill [--dest <dir>] [--check] [--list] [--quiet]',
+    'Usage: agentq-skill [--dest <dir>] [--check] [--list] [--quiet] [--version]',
     '',
     'Copies this package\'s skill/ directory (30 files) to a destination,',
     'default ' + defaultDestination() + '.',
@@ -72,6 +85,7 @@ function usage(out) {
     '                 the packaged bytes and the eight executable modes',
     '  --list         print the packaged file list and exit',
     '  --quiet        only report failures',
+    '  --version      print this package\'s version and exit',
     '',
     'Exit codes: 0 ok / match, 1 drift (--check only), 2 usage or unsafe path.',
     '',
@@ -213,6 +227,9 @@ function main(argv) {
       case '--list':
         list = true;
         break;
+      case '--version':
+        process.stdout.write(PROGRAM + ' ' + packageVersion() + '\n');
+        return 0;
       case '--quiet':
         quiet = true;
         break;

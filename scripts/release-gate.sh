@@ -62,7 +62,12 @@ one 'README' 'README.md' '^\*\*Version:\*\* '
 v=${v#\*\*Version:\*\* }
 compare 'README' 'README.md' "${v%% *}"
 
-v=$(grep -m1 '^version: ' skill/SKILL.md || true)
+# Only the FRONTMATTER record counts, and smoke/01 agrees.  A plain `grep -m1`
+# over the whole file was satisfied by a body line: dropping the frontmatter
+# `version:` and leaving `version: 0.1.88` in the prose kept this gate green
+# while the Skill metadata was already broken (measured by a review 2026-12-10).
+# smoke/01 ran the honest check, but tag pushes do not run smoke/01.
+v=$(awk 'NR == 1 { next } /^---$/ { exit } /^version: / { found = $0 } END { print found }' skill/SKILL.md)
 one 'Skill' 'skill/SKILL.md' '^version: '
 compare 'Skill' 'skill/SKILL.md' "${v#version: }"
 

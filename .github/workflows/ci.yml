@@ -106,7 +106,12 @@ jobs:
             echo 'a check skipped or was only partially verified beyond the one named structural skip' >&2
             exit 1
           fi
-          grep -qE '^PASS checks: [0-9]+ ran, [01] skipped, 0 partial, 0 failed' smoke.log
+          # `failed` is the last fixed field; an optional `, N notcovered`
+          # clause may follow it, and nothing else.  Before 0.1.89 that bucket
+          # never appeared in the verdict line at all, so a run whose real
+          # checks passed but whose sub-parts were never verified printed the
+          # same summary as a complete one (found by a review 2026-12-10).
+          grep -qE '^PASS checks: [0-9]+ ran, [01] skipped, 0 partial, 0 failed(, [0-9]+ notcovered)? \([0-9]+s\)$' smoke.log
           # The check COUNT must be pinned independently of the filesystem.
           # `run-tests.sh` already compares `ran` against the number of files it
           # FOUND, which is not a gate: delete a smoke file and both numbers
