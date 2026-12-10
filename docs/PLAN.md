@@ -2083,3 +2083,17 @@ non-reparse path」——把人指向路径，而路径完全正常。这条分�
 
 **教训**：谓词收紧后，凡是**按名字**表示「两者皆可」的包装函数都要重新过一遍，而不是只修报错的那一处。
 0.1.86 修的是「报错的位置」，这次修的是「同一类位置」。
+
+### 2026-12-10（续）回滚也被同一类缺陷挡住了
+
+0.1.87 修了「artifact 断言接受两种类型」。再顺着同一类看**谓词**（`Test-NonReparseArtifactPath`）的四个调用点，
+发现 `Restore-MovedLegacyArtifacts` 里两处没带 `-AllowDirectory`：迁移物包含目录，于是
+**一次失败的迁移会让回滚自己抛 `Legacy AgentQ source path is unsafe during rollback`**——
+先出错、再拒绝收拾，是比原故障更坏的状态。两处补齐。
+
+**封口方式**（`smoke/13`，静态但精确）：资产里所有 `Test-NonReparseArtifactPath -Path` 调用都必须带
+`-AllowDirectory`（它们全按「文件或目录」语义使用），而 `Assert-NonReparseArtifactPath` 的调用点必须**不带**
+（开关已内置于断言）。摘掉任意一处即红：实测报 `artifact predicates must all allow a directory (3/4)`。
+
+至此这一类共修三次：0.1.86（stage/root）、0.1.87（断言语义）、0.1.88（回滚谓词）。**教训**是复查「收紧了某个底层判定」
+时，要按**每一个包装层和每一个调用点**过一遍，而不是只修当下报错的那一条路径。

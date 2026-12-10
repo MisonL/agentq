@@ -32,7 +32,7 @@ $expectedClientHash = "28b0756d54ec16ce13d78b251d086aa62e0057089cb27f793cd649f97
 $expectedDaemonHash = "aafa05e2f26cda9aff3eeb9be261e8f9f67752d1e9bb7fbcb47318e35c52ab1d"
 $releaseVersion = "4.0.4"
 $releaseBaseUrl = "https://github.com/Nukesor/pueue/releases/download/v$releaseVersion"
-$agentqVersion = "0.1.87"
+$agentqVersion = "0.1.88"
 $clientAssetName = "pueue-x86_64-pc-windows-msvc.exe"
 $daemonAssetName = "pueued-x86_64-pc-windows-msvc.exe"
 $gitBashPath = $null
@@ -2334,7 +2334,7 @@ function Restore-MovedLegacyArtifacts {
     foreach ($artifact in @($legacyMovedArtifacts | Sort-Object { $_.Destination.Length } -Descending)) {
         $destinationItem = Get-Item -LiteralPath $artifact.Destination -Force -ErrorAction SilentlyContinue
         if ($null -eq $destinationItem) {
-            if (Test-NonReparseArtifactPath -Path $artifact.Destination -AllowMissing) {
+            if (Test-NonReparseArtifactPath -Path $artifact.Destination -AllowMissing -AllowDirectory) {
                 throw "Legacy AgentQ artifact is missing during rollback: $($artifact.Destination)"
             }
             throw "Legacy AgentQ artifact is unsafe during rollback: $($artifact.Destination)"
@@ -2346,7 +2346,7 @@ function Restore-MovedLegacyArtifacts {
             Assert-NonReparseArtifactPath -Path $artifact.Source -Description "legacy rollback source"
             throw "Legacy AgentQ source path unexpectedly exists during rollback: $($artifact.Source)"
         }
-        if (!(Test-NonReparseArtifactPath -Path $artifact.Source -AllowMissing)) {
+        if (!(Test-NonReparseArtifactPath -Path $artifact.Source -AllowMissing -AllowDirectory)) {
             throw "Legacy AgentQ source path is unsafe during rollback: $($artifact.Source)"
         }
         $sourceParent = Split-Path -Parent $artifact.Source

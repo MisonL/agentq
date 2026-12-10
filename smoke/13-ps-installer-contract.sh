@@ -809,6 +809,22 @@ PSEOF
     rm -rf -- "$harness"
 fi
 
+# --- no artifact call site may be left behind -------------------------------
+# Every artifact predicate call means "file or directory", so all of them must
+# allow a directory; the assertion builds that in, so its call sites must not
+# carry the switch (a leftover would be dead weight that hides the next edit).
+# Measured 2026-12-10: two rollback predicates still refused directories, so a
+# legacy host whose migration failed would have had its ROLLBACK refuse to run.
+artifact_sites=$(grep -c 'Test-NonReparseArtifactPath -Path' "$installer" || true)
+artifact_allowed=$(grep -c 'Test-NonReparseArtifactPath -Path.*-AllowDirectory' "$installer" || true)
+artifact_stale=$(grep -c 'Assert-NonReparseArtifactPath.*-AllowDirectory' "$installer" || true)
+cases=$((cases + 1))
+if [ "$artifact_sites" -ne "$artifact_allowed" ] || [ "$artifact_stale" -ne 0 ]; then
+    printf 'ps-installer: artifact predicates must all allow a directory (%s/%s) and the assertion must carry none (%s)\n' \
+        "$artifact_allowed" "$artifact_sites" "$artifact_stale" >&2
+    failures=$((failures + 1))
+fi
+
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
