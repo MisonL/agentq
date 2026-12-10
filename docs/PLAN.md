@@ -2061,3 +2061,25 @@ symlink"）；去掉 `umask 077` → `755, expected 700`。
 **同类问题的教训**：谓词收紧时，凡是被它「包装」的函数都要一起改；只改底层会让上层静默变成
 「永远 false」，而错误消息说的是「路径不合法」——最费时间的一种误导。静态规则（`smoke/13` 新增）
 钉住两处转发与 stage 调用，因为跑真安装需要管理员、pueue 二进制和服务，冒烟里无法行为化。
+
+### 2026-12-10 把 0.1.86 的修法做完整：artifact 断言也是「半边」
+
+0.1.86 修的是 stage 目录与 existing root，改法是「目录谓词转发 `-AllowDirectory`、`Require-Path` 加开关」。
+第二天按**同一类**去审计剩下的调用点，发现 `Assert-NonReparseArtifactPath` 仍然用严格文件谓词——而它的
+调用点里有一半是目录：legacy 迁移清单的 `.config\agentq`、`$legacyDataDirectory`，以及
+`legacy artifact destination parent`、`staging root`、`AgentQ root`、`transaction path`。
+所以**从老布局升级的主机**会在迁移分支退 `2`，消息还是「legacy artifact source must be a regular
+non-reparse path」——把人指向路径，而路径完全正常。这条分支在这台测试机上一次都没走到（它没有老布局）。
+
+**修法**：`Assert-NonReparseArtifactPath` 按名字的语义接受文件与目录两种；需要「必须是文件」的地方
+（SHA-256 输入、被执行的路径）仍走严格的 `Assert-NonReparseFilePath`，那条收紧原样保留。
+同时删掉调用点上已经多余的 `-AllowDirectory`，免得下次又出现「一半带一半不带」。
+
+**取证**：`smoke/13` 从 13 例到 14 例，新用例是**行为化**的——用 `awk` 把资产里的五个谓词函数
+原样切到临时目录，真建一个目录、一个文件、一个不存在的路径，断言
+`directory=accepted file=accepted missing=refused dir-assert-directory=accepted dir-assert-file=refused`。
+两个方向各做了一次红证：把 artifact 断言的转发去掉 → `directory=refused`；把目录谓词的转发去掉 →
+`dir-assert-directory=MISMATCH`。
+
+**教训**：谓词收紧后，凡是**按名字**表示「两者皆可」的包装函数都要重新过一遍，而不是只修报错的那一处。
+0.1.86 修的是「报错的位置」，这次修的是「同一类位置」。

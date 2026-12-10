@@ -32,7 +32,7 @@ $expectedClientHash = "28b0756d54ec16ce13d78b251d086aa62e0057089cb27f793cd649f97
 $expectedDaemonHash = "aafa05e2f26cda9aff3eeb9be261e8f9f67752d1e9bb7fbcb47318e35c52ab1d"
 $releaseVersion = "4.0.4"
 $releaseBaseUrl = "https://github.com/Nukesor/pueue/releases/download/v$releaseVersion"
-$agentqVersion = "0.1.86"
+$agentqVersion = "0.1.87"
 $clientAssetName = "pueue-x86_64-pc-windows-msvc.exe"
 $daemonAssetName = "pueued-x86_64-pc-windows-msvc.exe"
 $gitBashPath = $null
@@ -1500,17 +1500,20 @@ function Assert-NonReparseArtifactPath {
     param(
         [string]$Path,
         [string]$Description,
-        [switch]$AllowMissing,
-        # Callers that mean a DIRECTORY pass this.  The predicate is named for
-        # artifacts (file or directory), but the underlying check refuses
-        # directories unless told otherwise -- so a directory site without this
-        # switch fails with "must be a regular non-reparse path" even though the
-        # directory is perfectly ordinary (measured 2026-12-09: the Windows
-        # installer could not install or upgrade at all).
-        [switch]$AllowDirectory
+        [switch]$AllowMissing
     )
 
-    if (!(Test-NonReparseArtifactPath -Path $Path -AllowMissing:$AllowMissing -AllowDirectory:$AllowDirectory)) {
+    # An ARTIFACT is either kind, and this helper is used for both: the legacy
+    # migration list holds files (`pueue.exe`) and directories (`.config\agentq`,
+    # the legacy data directory), and the staging/root/data paths are all
+    # directories.  Asking the file predicate without -AllowDirectory made every
+    # directory answer false, which is how the whole Windows installer came to
+    # refuse its own stage path (2026-12-09) and how the legacy-migration branch
+    # would have refused `legacy artifact source` (same class, found 2026-12-10 by
+    # auditing the call sites rather than waiting for a legacy host).  Callers
+    # that need a FILE specifically use Assert-NonReparseFilePath, which stays
+    # strict.
+    if (!(Test-NonReparseArtifactPath -Path $Path -AllowMissing:$AllowMissing -AllowDirectory)) {
         throw "AgentQ $Description must be a regular non-reparse path: $Path"
     }
 }
@@ -2314,9 +2317,9 @@ function Move-LegacyArtifact {
     if ($null -ne $sourceItem) {
         $destinationParent = Split-Path -Parent $DestinationPath
         Assert-NonReparseArtifactPath -Path $SourcePath -Description "legacy artifact source"
-        Assert-NonReparseArtifactPath -Path $destinationParent -Description "legacy artifact destination parent" -AllowDirectory -AllowMissing
+        Assert-NonReparseArtifactPath -Path $destinationParent -Description "legacy artifact destination parent" -AllowMissing
         [System.IO.Directory]::CreateDirectory($destinationParent) | Out-Null
-        Assert-NonReparseArtifactPath -Path $destinationParent -Description "legacy artifact destination parent" -AllowDirectory
+        Assert-NonReparseArtifactPath -Path $destinationParent -Description "legacy artifact destination parent"
         Assert-NonReparseArtifactPath -Path $DestinationPath -Description "legacy artifact destination" -AllowMissing
         Move-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
         Assert-NonReparseArtifactPath -Path $DestinationPath -Description "legacy artifact destination"
@@ -2347,9 +2350,9 @@ function Restore-MovedLegacyArtifacts {
             throw "Legacy AgentQ source path is unsafe during rollback: $($artifact.Source)"
         }
         $sourceParent = Split-Path -Parent $artifact.Source
-        Assert-NonReparseArtifactPath -Path $sourceParent -Description "legacy rollback source parent" -AllowDirectory -AllowMissing
+        Assert-NonReparseArtifactPath -Path $sourceParent -Description "legacy rollback source parent" -AllowMissing
         [System.IO.Directory]::CreateDirectory($sourceParent) | Out-Null
-        Assert-NonReparseArtifactPath -Path $sourceParent -Description "legacy rollback source parent" -AllowDirectory
+        Assert-NonReparseArtifactPath -Path $sourceParent -Description "legacy rollback source parent"
         Assert-NonReparseArtifactPath -Path $artifact.Source -Description "legacy rollback source" -AllowMissing
         Move-Item -LiteralPath $artifact.Destination -Destination $artifact.Source
         Assert-NonReparseArtifactPath -Path $artifact.Source -Description "legacy rollback source"
@@ -2363,7 +2366,7 @@ function Copy-AgentQData {
         [string]$DestinationDirectory
     )
 
-    Assert-NonReparseArtifactPath -Path $SourceDirectory -Description "AgentQ data source" -AllowDirectory -AllowMissing
+    Assert-NonReparseArtifactPath -Path $SourceDirectory -Description "AgentQ data source" -AllowMissing
     $sourceItem = Get-Item -LiteralPath $SourceDirectory -Force -ErrorAction SilentlyContinue
     if ($null -eq $sourceItem) {
         return
@@ -2374,9 +2377,9 @@ function Copy-AgentQData {
     [void]@(Get-PrivateTreeItems -Path $DestinationDirectory)
     foreach ($item in @(Get-ChildItem -LiteralPath $SourceDirectory -Force)) {
         $destinationItem = Join-Path $DestinationDirectory $item.Name
-        Assert-NonReparseArtifactPath -Path $destinationItem -Description "AgentQ data destination item" -AllowDirectory -AllowMissing
+        Assert-NonReparseArtifactPath -Path $destinationItem -Description "AgentQ data destination item" -AllowMissing
         Copy-Item -LiteralPath $item.FullName -Destination $DestinationDirectory -Recurse -Force
-        Assert-NonReparseArtifactPath -Path $destinationItem -Description "AgentQ data destination item" -AllowDirectory
+        Assert-NonReparseArtifactPath -Path $destinationItem -Description "AgentQ data destination item"
     }
     [void]@(Get-PrivateTreeItems -Path $DestinationDirectory)
 }
@@ -2940,7 +2943,7 @@ function Restore-Transaction {
         if ($canRestore -and $candidateInstalled -and ($null -ne $candidateRootItem)) {
             if (!(Invoke-RollbackStep -Description "failed to isolate the candidate AgentQ root" -Action {
                         Assert-NonReparseDirectoryPath -Path $rootDirectory -Description "candidate AgentQ root"
-                        Assert-NonReparseArtifactPath -Path $failedRootDirectory -Description "failed AgentQ root" -AllowDirectory -AllowMissing
+                        Assert-NonReparseArtifactPath -Path $failedRootDirectory -Description "failed AgentQ root" -AllowMissing
                         $failedRootItem = Get-Item -LiteralPath $failedRootDirectory -Force -ErrorAction SilentlyContinue
                         if ($null -ne $failedRootItem) {
                             throw "AgentQ transaction path already exists: $failedRootDirectory"
@@ -2959,7 +2962,7 @@ function Restore-Transaction {
                 $canRestore = $false
             } elseif (!(Invoke-RollbackStep -Description "failed to restore the previous AgentQ root" -Action {
                             Assert-NonReparseDirectoryPath -Path $backupRootDirectory -Description "backup AgentQ root"
-                            Assert-NonReparseArtifactPath -Path $rootDirectory -Description "AgentQ root" -AllowDirectory -AllowMissing
+                            Assert-NonReparseArtifactPath -Path $rootDirectory -Description "AgentQ root" -AllowMissing
                             $restoredRootItem = Get-Item -LiteralPath $rootDirectory -Force -ErrorAction SilentlyContinue
                             if ($null -ne $restoredRootItem) {
                                 throw "AgentQ transaction path already exists: $rootDirectory"
@@ -3115,7 +3118,7 @@ try {
     } elseif ($legacyMigrationRequired) {
         Assert-NoActivePueueTasks -ClientPath $legacyClientPath -ConfigPath $legacyConfigPath -Description "Legacy"
     }
-    Assert-NonReparseArtifactPath -Path $stageRootDirectory -Description "staging root" -AllowDirectory -AllowMissing
+    Assert-NonReparseArtifactPath -Path $stageRootDirectory -Description "staging root" -AllowMissing
     [System.IO.Directory]::CreateDirectory($stageRootDirectory) | Out-Null
     Assert-NonReparseDirectoryPath -Path $stageRootDirectory -Description "staging root"
     $stageConfigDirectory = Join-Path $stageRootDirectory "config"
@@ -3132,7 +3135,7 @@ try {
         $stageRuntimeDirectory
     )
     foreach ($directory in $stageDirectories) {
-        Assert-NonReparseArtifactPath -Path $directory -Description "staging directory" -AllowDirectory -AllowMissing
+        Assert-NonReparseArtifactPath -Path $directory -Description "staging directory" -AllowMissing
         [System.IO.Directory]::CreateDirectory($directory) | Out-Null
         Assert-NonReparseDirectoryPath -Path $directory -Description "staging directory"
     }
@@ -3172,7 +3175,7 @@ try {
         $previousDaemonStopped = $true
         Copy-AgentQData -SourceDirectory (Join-Path $rootDirectory "data") -DestinationDirectory $stageDataDirectory
         Set-PrivateTreeAcl -Path $stageRootDirectory
-        Assert-NonReparseArtifactPath -Path $backupRootDirectory -Description "backup AgentQ root" -AllowDirectory -AllowMissing
+        Assert-NonReparseArtifactPath -Path $backupRootDirectory -Description "backup AgentQ root" -AllowMissing
         $backupRootItem = Get-Item -LiteralPath $backupRootDirectory -Force -ErrorAction SilentlyContinue
         if ($null -ne $backupRootItem) {
             throw "AgentQ transaction path already exists: $backupRootDirectory"
@@ -3189,7 +3192,7 @@ try {
     }
 
     Assert-NonReparseDirectoryPath -Path $stageRootDirectory -Description "staging root"
-    Assert-NonReparseArtifactPath -Path $rootDirectory -Description "AgentQ root" -AllowDirectory -AllowMissing
+    Assert-NonReparseArtifactPath -Path $rootDirectory -Description "AgentQ root" -AllowMissing
     $rootBeforeInstallItem = Get-Item -LiteralPath $rootDirectory -Force -ErrorAction SilentlyContinue
     if ($null -ne $rootBeforeInstallItem) {
         throw "AgentQ transaction path already exists: $rootDirectory"
@@ -3247,11 +3250,11 @@ try {
         if ($existingLegacyArtifacts.Count -gt 0) {
             $legacyWorkDirectory = Join-Path $rootDirectory ("legacy-work-" + $PID)
             $legacyBackupDirectory = Join-Path $legacyWorkDirectory ("backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-            Assert-NonReparseArtifactPath -Path $legacyWorkDirectory -Description "legacy migration work directory" -AllowDirectory -AllowMissing
+            Assert-NonReparseArtifactPath -Path $legacyWorkDirectory -Description "legacy migration work directory" -AllowMissing
             Assert-NonReparseDirectoryPath -Path $legacyWorkDirectory -Description "legacy migration work directory" -AllowMissing
             [System.IO.Directory]::CreateDirectory($legacyWorkDirectory) | Out-Null
             Assert-NonReparseDirectoryPath -Path $legacyWorkDirectory -Description "legacy migration work directory"
-            Assert-NonReparseArtifactPath -Path $legacyBackupDirectory -Description "legacy migration backup directory" -AllowDirectory -AllowMissing
+            Assert-NonReparseArtifactPath -Path $legacyBackupDirectory -Description "legacy migration backup directory" -AllowMissing
             $legacyBackupItem = Get-Item -LiteralPath $legacyBackupDirectory -Force -ErrorAction SilentlyContinue
             if ($null -ne $legacyBackupItem) {
                 Assert-NonReparseDirectoryPath -Path $legacyBackupDirectory -Description "legacy migration backup directory"

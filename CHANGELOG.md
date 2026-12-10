@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.87](https://github.com/MisonL/agentq/releases/tag/v0.1.87)**（2026-12-10）— 把「artifact」断言改成同时接受文件与目录：老布局主机走 legacy 迁移分支时会以「路径不合法」退 `2`（同类缺陷的另一半）。
 - **[v0.1.86](https://github.com/MisonL/agentq/releases/tag/v0.1.86)**（2026-12-09）— **修复 Windows 服务端安装器完全无法安装/升级**（目录被当成文件校验，exit 2）；真机验证 0.1.30 → 0.1.86 升级、协议端到端与回滚。
 - **[v0.1.85](https://github.com/MisonL/agentq/releases/tag/v0.1.85)**（2026-12-09）— `remove --request` 补上两种剩余形状的用例（隔离路径是普通文件、目标已存在），并把「退役后同 id 换命令重试」这条边界写进文档。
 - **[v0.1.84](https://github.com/MisonL/agentq/releases/tag/v0.1.84)**（2026-12-09）— `remove --request` 加固：隔离目录不再跟随软链（P1），搬移改为 link-then-unlink 的原子形态，成功路径补 fsync。
@@ -114,6 +115,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-10  **同类缺陷的另一半**：`Assert-NonReparseArtifactPath` 也用严格文件谓词，而它被用在**既可能是文件也可能是目录**的位置——legacy 迁移清单里 `.config\agentq` 和老数据目录都是目录。后果是**从老布局升级的主机**会在迁移分支以 `legacy artifact source must be a regular non-reparse path` 退 `2`；0.1.86 只修了 stage/root 那半边，这一支没人走过。现在该断言按名字的语义接受两种类型，需要「必须是文件」的地方仍走严格的 `Assert-NonReparseFilePath`（哈希与执行路径不变）。`smoke/13` 增加**行为化**用例：把资产里的谓词函数切出来，真建一个目录、一个文件、一个不存在的路径，断言 `directory=accepted file=accepted missing=refused dir-assert-directory=accepted dir-assert-file=refused`。
+  |  `./run-tests.sh` → 35 ran, 0 failed；`smoke/13` 14 例；还原两处转发后该用例立即变红（`directory=refused` / `dir-assert-directory=MISMATCH`）
 2026-12-10  **文档更正（无代码变更，不打 tag）**：`CLAUDE.md` 里「Windows 服务端安装路径没有真机证据」已过期——2026-12-09 补上了 0.1.30 → 0.1.86 的升级、协议端到端与回滚证据；`docs/verification-status.md` 增加对应小节，并记下那次验证发现的安装器 P1（目录谓词恒 false，任何 Windows 主机都装不上）。
   |  `sh scripts/release-gate.sh v0.1.86` → 9 record(s)；`smoke/01`、`/16`、`/31`、`/34` 全绿
 2026-12-09  **Windows 服务端安装器此前在任何主机上都无法安装或升级**（P1，真机发现）。2026-11-21 把文件谓词收紧成「拒绝目录，除非显式允许」后，两个包装谓词仍在用严格版本：`Test-NonReparseArtifactPath` 与 `Test-NonReparseDirectoryPath` 都转发到它而不带开关，于是**目录永远返回 false**——`Require-Path -Path $StageDirectory`、数据源、staging root、existing root 全部报 `must be a regular non-reparse path` 并退 `2`。修法：目录专用谓词转发 `-AllowDirectory`，`Require-Path` 增加同名开关且只在 stage 目录那一处使用，其余（哈希、执行）保持严格。真机验证：0.1.30 的部署 → 安装 0.1.86（`updated_atomically: true`、无残留）→ `status`/`submit`/`lookup`/`wait`/`logs`/`remove` 全通 → 回滚到 0.1.30 副本（服务恢复、协议可用）→ 再升回 0.1.86。

@@ -757,6 +757,58 @@ if [ "$lock_status" -ne 0 ] || [ "$lock_out" != "OPLOCK-OK" ]; then
         "$(head -3 "$work/oplock.err" | tr '\n' ' ')" >&2
     failures=$((failures + 1))
 fi
+# --- the ARTIFACT assertion must accept a directory ---------------------------
+# Behavioural, not static: the predicate functions are cut out of the real asset
+# at test time and driven against a real directory and a real file, so a change
+# that makes the helper refuse directories again changes the verdict.
+if command -v pwsh >/dev/null 2>&1; then
+    harness=$(mktemp -d "${TMPDIR:-/tmp}/agentq-ps13.XXXXXX")
+    awk '/^function Test-NonReparseFilePath/,/^}$/' "$installer" > "$harness/predicates.ps1"
+    awk '/^function Test-NonReparseArtifactPath/,/^}$/' "$installer" >> "$harness/predicates.ps1"
+    awk '/^function Assert-NonReparseArtifactPath/,/^}$/' "$installer" >> "$harness/predicates.ps1"
+    awk '/^function Test-NonReparseDirectoryPath/,/^}$/' "$installer" >> "$harness/predicates.ps1"
+    awk '/^function Assert-NonReparseDirectoryPath/,/^}$/' "$installer" >> "$harness/predicates.ps1"
+    mkdir -p "$harness/a-directory"
+    : > "$harness/a-file"
+    cat > "$harness/drive.ps1" <<'PSEOF'
+param([string]$Root)
+. (Join-Path $Root "predicates.ps1")
+$verdicts = @()
+foreach ($case in @(
+    @{ Name = "directory"; Path = (Join-Path $Root "a-directory") },
+    @{ Name = "file";      Path = (Join-Path $Root "a-file") },
+    @{ Name = "missing";   Path = (Join-Path $Root "does-not-exist") }
+)) {
+    $threw = $false
+    try { Assert-NonReparseArtifactPath -Path $case.Path -Description "probe" }
+    catch { $threw = $true }
+    $verdicts += ("{0}={1}" -f $case.Name, $(if ($threw) { "refused" } else { "accepted" }))
+}
+# The directory assertion is the one the stage path goes through, and it had
+# the mirror-image defect: its predicate forwarded to the file predicate without
+# -AllowDirectory, so it could never accept an existing directory either.
+foreach ($case in @(
+    @{ Name = "dir-assert-directory"; Path = (Join-Path $Root "a-directory"); Want = "accepted" },
+    @{ Name = "dir-assert-file";      Path = (Join-Path $Root "a-file");      Want = "refused" }
+)) {
+    $threw = $false
+    try { Assert-NonReparseDirectoryPath -Path $case.Path -Description "probe" }
+    catch { $threw = $true }
+    $got = $(if ($threw) { "refused" } else { "accepted" })
+    if ($got -ne $case.Want) { $verdicts += ("{0}=MISMATCH" -f $case.Name) }
+    else { $verdicts += ("{0}={1}" -f $case.Name, $got) }
+}
+$verdicts -join " "
+PSEOF
+    verdict=$(pwsh -NoProfile -File "$harness/drive.ps1" -Root "$harness" 2>&1 | tr -d '\r' | tail -1)
+    cases=$((cases + 1))
+    if [ "$verdict" != "directory=accepted file=accepted missing=refused dir-assert-directory=accepted dir-assert-file=refused" ]; then
+        printf 'ps-installer: the artifact assertion must accept files and directories, refuse a missing path; got [%s]\n' "$verdict" >&2
+        failures=$((failures + 1))
+    fi
+    rm -rf -- "$harness"
+fi
+
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
