@@ -2579,6 +2579,42 @@ for release_gate_candidate in "$release_gate_workflow" "$root/.github/workflows/
     release_gate_gaps=$((release_gate_gaps + 1))
     release_gate_annotation=missing
 done
+# A tag must point at a commit the SUITE has seen.  ci.yml triggers on branch
+# pushes, pull requests and dispatch -- never on a tag -- so nothing tied
+# "release" to "tested" until 2026-12-10: a commit that never went through ci,
+# not even on main, could be tagged and released as long as the version records
+# and the changelog index agreed with the tag (and npm.yml would have published
+# it with a token set).  Both workflows that decide whether a tag is releasable
+# must ask that question, and the answer must come from the API's own field:
+# the marker is the query parameter, so a step that merely says "ci" in prose
+# does not satisfy it.  Same prose-is-not-a-read matcher as above.
+release_gate_ci_green=missing
+release_gate_ci_gaps=0
+for release_gate_candidate in "$release_gate_workflow" "$root/.github/workflows/npm.yml"; do
+    if release_gate_reads "$release_gate_candidate" 'actions/workflows/ci.yml/runs' 'head_sha'; then
+        continue
+    fi
+    printf 'release-gate FAILED (%s does not require a green ci run for the tagged commit; a tag on a commit the suite never saw would release)\n' \
+        "$(basename "$release_gate_candidate")" >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+done
+# Two-way calibration: a comment naming the endpoint must NOT count, and the
+# real `gh api` line must.
+release_gate_ci_fixture=$(mktemp "${TMPDIR:-/tmp}/agentq-release-ci.XXXXXX")
+printf '%s\n' '# gh api actions/workflows/ci.yml/runs?head_sha=$SHA in a comment must not count' >"$release_gate_ci_fixture"
+if release_gate_reads "$release_gate_ci_fixture" 'actions/workflows/ci.yml/runs' 'head_sha'; then
+    printf '%s\n' 'release-gate FAILED (its ci-run matcher accepts a comment-only mention)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+printf '%s\n' 'gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA" --jq .' >>"$release_gate_ci_fixture"
+if ! release_gate_reads "$release_gate_ci_fixture" 'actions/workflows/ci.yml/runs' 'head_sha'; then
+    printf '%s\n' 'release-gate FAILED (its ci-run matcher rejects the real query line)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+rm -f "$release_gate_ci_fixture"
+release_gate_gaps=$((release_gate_gaps + release_gate_ci_gaps))
+[ "$release_gate_ci_gaps" -ne 0 ] || release_gate_ci_green=asserted
+
 # The summary must not claim `asserted` for a red gate, and must not claim
 # `missing` for a green one: derive it from the gap count after the loop.
 if [ "$release_gate_gaps" -eq 0 ]; then
@@ -2642,7 +2678,7 @@ fi
 # (shellcheck does not flag a self-increment; measured 2026-11-04 in this very
 # round: an unused `release_gate_from_tree` was caught by smoke/05's shellcheck
 # lock, which is why the count now has a consumer).
-release_gate_state="checked($release_gate_records)+annotated=$release_gate_annotation+smoke31=$release_gate_smoke31"
+release_gate_state="checked($release_gate_records)+annotated=$release_gate_annotation+ci-green=$release_gate_ci_green+smoke31=$release_gate_smoke31"
 
 # --- config-file path patterns must still point at real files ----------------
 # .gitattributes and .editorconfig name paths in order to protect them, and a

@@ -4575,6 +4575,61 @@ elif ! grep -qF 'wait budget of 1 seconds elapsed' "$work/wait-budget.err"; then
     failures=$((failures + 1))
 fi
 
+
+# --- the temporary file this client writes is private ------------------------
+# New-TemporaryPath is what Invoke-SshLogged uses for the `-E` ssh log, the
+# captured remote stderr and the wait log, so the mode of that file is a
+# contract, not housekeeping.  On Unix [File]::Open honours the ambient umask,
+# and under the common 022 the file landed group- and world-readable (measured
+# 2026-12-10 on pwsh 7.5.4/macOS: `-rw-r--r--`); sshp.ps1 narrows the mode on
+# the very same call, agentq.ps1 did not.  The POSIX client sidesteps it by
+# creating a 0700 directory with mktemp -d.
+#
+# Driving the REAL function, not a copy: it is lifted out of the asset with the
+# PowerShell AST and given the two helpers it calls.  A copy would pass while
+# the asset regressed -- the failure mode this suite keeps finding.
+cases=$((cases + 1))
+cat >"$work/mode-driver.ps1" <<'PSDRIVEREOF'
+param([string]$Asset)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Asset).Path, [ref]$null, [ref]$null)
+$found = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-TemporaryPath' }, $true)
+if ($found.Count -ne 1) { [Console]::Error.WriteLine("expected one New-TemporaryPath, found $($found.Count)"); exit 3 }
+$stubs = @'
+function Assert-NonReparseTemporaryFilePath { param([string]$Path) if (!(Test-Path -LiteralPath $Path)) { throw "missing: $Path" } }
+function Remove-SafeTemporaryFile { param([string]$Path) Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue; return $true }
+'@
+. ([scriptblock]::Create($stubs + "`n" + $found[0].Extent.Text))
+$created = New-TemporaryPath -Prefix 'agentq-smoke-mode'
+try {
+    Write-Output ("mode=" + (Get-Item -LiteralPath $created).UnixMode)
+} finally {
+    Remove-Item -LiteralPath $created -Force -ErrorAction SilentlyContinue
+}
+PSDRIVEREOF
+mode_output=''
+mode_status=0
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+    # umask 022 is the shape that exposes the defect; 077 would hide it.
+    mode_output=$(sh -c "umask 022; \"\$1\" -NoProfile -NonInteractive -File \"\$2\" \"\$3\"" _ \
+        "$pwsh_binary" "$work/mode-driver.ps1" "$client_arg" 2>"$work/mode-err") || mode_status=$?
+    if [ "$mode_status" -ne 0 ]; then
+        printf 'ps-client temporary-file mode: the driver exited %s\n' "$mode_status" >&2
+        head -3 "$work/mode-err" >&2 || true
+        failures=$((failures + 1))
+    elif [ "$mode_output" != "mode=-rw-------" ]; then
+        printf 'ps-client temporary-file mode: expected -rw-------, got %s (the -E log and the captured stderr are readable by every local user)\n' "${mode_output:-<no output>}" >&2
+        failures=$((failures + 1))
+    fi
+else
+    # Windows has no POSIX mode and inherits a per-user temp ACL, so there is
+    # nothing to assert here.  Stated as a token rather than silently passing,
+    # and the reason is the allowlisted `needs-non-Windows`: a new reason would
+    # turn the Windows CI job red (smoke/01 checks every reason a local run can
+    # print against that job's allowlist -- measured 2026-12-10, this very
+    # token did exactly that).
+    mode_output='mode=NOT-covered(needs-non-Windows)'
+fi
+
 # The success line is printed only AFTER the failure gate: until 2026-10-16 it
 # came first, so a red run printed "checks passed: cases=..." and then the
 # failures on stderr -- a tail of stdout alone read as a green summary.
@@ -4583,5 +4638,5 @@ if [ "$failures" -ne 0 ]; then
     exit 1
 fi
 
-printf 'ps-client-contract checks passed: cases=%s twin=%s pwsh=%s ps51=%s stdin-open-pipe=%s reason=forwarded/injection-safe/failure-only modes=validated\n' \
-    "$cases" "$twin_state" "$ps_version" "$ps51_state" "$stdin_open_pipe_state"
+printf 'ps-client-contract checks passed: cases=%s twin=%s pwsh=%s ps51=%s stdin-open-pipe=%s tempfile-mode=%s reason=forwarded/injection-safe/failure-only modes=validated\n' \
+    "$cases" "$twin_state" "$ps_version" "$ps51_state" "$stdin_open_pipe_state" "$mode_output"

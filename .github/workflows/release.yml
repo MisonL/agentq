@@ -25,7 +25,11 @@ permissions:
 jobs:
   tag-matches-recorded-version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # 100, not 5: the "Require a green ci run" step WAITS for the ci run of the
+    # same commit, which is normally still starting when the tag is pushed
+    # together with main. Its own cap is 90 minutes; a 5-minute job timeout
+    # would kill that wait every release and read as "the gate is broken".
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -75,6 +79,51 @@ jobs:
         run: |
           set -eu
           sh scripts/release-gate.sh "$GITHUB_REF_NAME"
+
+      - name: Require a green ci run for this commit
+        # ci.yml only triggers on branch pushes, pull requests and dispatch, so
+        # nothing guaranteed that a tag points at a commit the suite ever saw.
+        # Measured by a review 2026-12-10: a commit that never went through ci
+        # -- not even on main -- could be tagged, and as long as the version
+        # records and the changelog index agreed with the tag, release went
+        # green (and npm.yml would have published it, had a token been set).
+        # The wait exists because the usual push is `main` and the tag
+        # together: ci starts at the same moment this workflow does, so the
+        # common case is "not finished yet", not "never ran".
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          wait_seconds=5400      # 90 minutes, above ci's own timeout
+          grace_seconds=180      # let the run for this push register at all
+          poll_seconds=30
+          deadline=$(( $(date +%s) + wait_seconds ))
+          grace_end=$(( $(date +%s) + grace_seconds ))
+          while : ; do
+            # head_sha needs the FULL sha; a short one silently matches nothing.
+            rows=$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
+              --jq '.workflow_runs[] | "\(.status)\t\(.conclusion // "")"' 2>/dev/null || true)
+            if printf '%s\n' "$rows" | grep -qx $'completed\tsuccess'; then
+              echo "ci is green for $GITHUB_SHA"
+              exit 0
+            fi
+            if printf '%s\n' "$rows" | grep -q $'^completed\t'; then
+              echo "::error::the ci run for $GITHUB_SHA did not succeed; a tag must point at a commit the suite passed"
+              printf '%s\n' "$rows" >&2
+              exit 1
+            fi
+            now=$(date +%s)
+            if [ "$now" -ge "$deadline" ]; then
+              echo "::error::no successful ci run for $GITHUB_SHA within ${wait_seconds}s"
+              exit 1
+            fi
+            if [ "$now" -ge "$grace_end" ] && [ -z "$rows" ]; then
+              echo "::error::no ci run exists for $GITHUB_SHA; this commit never went through the suite"
+              exit 1
+            fi
+            sleep "$poll_seconds"
+          done
 
       - name: Enforce the changelog and tag discipline at the tag
         # smoke/31 is the machine enforcement of the three-layer release

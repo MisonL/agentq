@@ -203,7 +203,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.89"
+$script:ClientVersion = "0.1.90"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
@@ -938,6 +938,38 @@ function New-TemporaryPath {
                 [System.IO.FileShare]::None
             )
             $stream.Dispose()
+            # Unix honours the ambient umask here, so under the common 022 this
+            # file was group- and world-readable (measured 2026-12-10 on pwsh
+            # 7.5.4/macOS: `-rw-r--r--`), while the POSIX client creates a 0700
+            # private directory first and sshp.ps1 narrows the mode on the very
+            # same [File]::Open.  The same file carries ssh `-E` diagnostics and
+            # the remote command's stderr (Invoke-SshLogged), so on a multi-user
+            # host "readable by everyone" is not the contract this client
+            # states.  Windows inherits a per-user temp ACL; the narrowing is
+            # Unix-only.
+            #
+            # Capability probe, NOT `$IsWindows`: that variable only exists in
+            # PowerShell Core, and this client runs under Windows PowerShell 5.1
+            # too (0.1.68 died exactly there calling SetUnixFileMode on .NET
+            # Framework).  Asking the type what it can do needs no version check.
+            $setUnixMode = [System.IO.File].GetMethods() |
+                Where-Object { $_.Name -eq 'SetUnixFileMode' } |
+                Where-Object {
+                    $modeParameters = $_.GetParameters()
+                    $modeParameters.Count -eq 2 -and
+                        $modeParameters[0].ParameterType -eq [string]
+                } |
+                Select-Object -First 1
+            if ($null -ne $setUnixMode -and
+                [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix) {
+                $unixModeType = $setUnixMode.GetParameters()[1].ParameterType
+                # A typed object[] rather than `@(...)`: PowerShell wraps array
+                # elements in PSObject and reflection's Invoke rejects it.
+                $unixModeArguments = [object[]]::new(2)
+                $unixModeArguments[0] = [string]$candidate
+                $unixModeArguments[1] = [System.Enum]::Parse($unixModeType, 'UserRead, UserWrite')
+                $setUnixMode.Invoke($null, $unixModeArguments) | Out-Null
+            }
             try {
                 Assert-NonReparseTemporaryFilePath -Path $candidate
             } catch {

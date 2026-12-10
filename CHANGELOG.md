@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.90](https://github.com/MisonL/agentq/releases/tag/v0.1.90)**（2026-12-10）— tag 终于必须指向一个「测过」的提交；PowerShell 客户端的临时文件在 Unix 上不再对本机所有用户可读；四处文档说法与代码对齐。
 - **[v0.1.89](https://github.com/MisonL/agentq/releases/tag/v0.1.89)**（2026-12-10）— 几个「失败被折叠成假成功」的出口：`remove` 的并发归档、请求锁的良性竞争、安装器的备份标志与退出码，以及会让门禁自己失明的三处检查。
 - **[v0.1.88](https://github.com/MisonL/agentq/releases/tag/v0.1.88)**（2026-12-10）— 老布局主机的**回滚**此前会被自己的谓词拒绝（`legacy rollback source is unsafe`）：目录被当成非法路径，迁移失败时回滚跑不起来。
 - **[v0.1.87](https://github.com/MisonL/agentq/releases/tag/v0.1.87)**（2026-12-10）— 把「artifact」断言改成同时接受文件与目录：老布局主机走 legacy 迁移分支时会以「路径不合法」退 `2`（同类缺陷的另一半）。
@@ -117,6 +118,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-10  `release.yml` 与 `npm.yml` 现在要求 tag 指向的提交有一份**成功**的 `ci` 运行记录：`ci.yml` 只对分支推送/PR/dispatch 触发，从不响应 tag，所以「发布」与「测过」之间此前没有任何绑定——一个连 `main` 都没上过的提交，只要版本常量与 changelog 索引自洽，就能打 tag 并发布（有 token 时 npm 照发）。常规形态是 `main` 与 tag 同时推、ci 此刻刚起步，所以这一步会等（上限 90 分钟），而「这个 SHA 从来没跑过」立刻失败。PowerShell 客户端的 `New-TemporaryPath` 补上了 Unix 文件模式收窄（`sshp.ps1` 早有、`agentq.ps1` 漏了）：umask 022 下 ssh `-E` 诊断与被捕获的远端 stderr 曾是 `-rw-r--r--`。文档四处对齐：README 的 tag 门禁段（它此前写着「不是门禁」）、测试机最新版本（0.1.58 → Windows 服务端 0.1.86 并注明 0.1.87 起未复验）、Windows `-Check` 只比字节不比执行位、`SKILL.md` 的 `--version`「仍会先做本地配置/凭据校验」。
+  |  `./run-tests.sh` → 35 ran, 1 failed（`31` 打 tag 前必然红）；`smoke/12` 233 例含新用例；三条红证：摘掉 release.yml 那一步 → `release-gate FAILED (release.yml does not require a green ci run…)`、摘掉模式收窄 → `expected -rw-------, got mode=-rw-r--r--`、CI 门禁三分支（真 API 成功 / 桩失败 / 真 API 无运行）各按预期退出
 2026-12-10  `remove` 在并发归档时会以 `2` 失败（rc=1「记录不存在」被当成读失败）；请求锁的「别人先收走了」被报成 `protocol_error`（应可重试）；POSIX 安装器的 `previous_wrapper`/`previous_service` 标志设在身份校验之后，校验失败时回滚会跳过恢复、清理再删掉唯一备份；`cp -R` 与 `find` 两处没包住（退 cp 自己的 1、读不到的子树被当成没有符号链接）。Windows 安装器的 `Release-MaintenanceLock` 在 `finally` 里 `throw`，成功载荷已打印却退 2。另外三处门禁自己会失明：`verify-pack` 的清单来自工作树（脏 `package.json` 能把未跟踪文件加成「npm 总会包含」，且 30 个部署文件丢 10 个仍过 `<20` 的软门槛）、`release-gate` 用全文 `grep -m1 '^version: '` 取 SKILL.md（正文里留一行就能骗过）、`run-tests` 的摘要不体现 NCOV（「没验」与「全绿」同形）。npm 包补 `--version`。
   |  `./run-tests.sh` → 35 ran, 1 failed（`31` 打 tag 前必然红）；`smoke/13` 15 例、`smoke/33` 22 例；抖动红证：脏 manifest 带未跟踪 bin → `verify-pack` 报 `unexpected file in the tarball`、部署单元写 31 → 计数守卫中止、SKILL.md 正文留 `version:` → 门禁报 `skill/SKILL.md says , tag v0.1.89 says 0.1.89`
 2026-12-10  接着把同一类清干净：`Restore-MovedLegacyArtifacts` 的两处**谓词**调用（`legacy rollback destination` / `legacy rollback source`）仍用严格文件判定。迁移物里有目录（`.config\agentq`、老数据目录），所以**一次失败的迁移会让回滚自己也退 `throw`「source path is unsafe during rollback」**——比原故障更糟：半迁移状态且拒绝收拾。两处补 `-AllowDirectory`。`smoke/13` 再加一条静态规则把这一类封口：资产里每个 `Test-NonReparseArtifactPath -Path` 调用都必须带 `-AllowDirectory`，而 `Assert-NonReparseArtifactPath` 的调用点必须不带（开关已内置），15 例。

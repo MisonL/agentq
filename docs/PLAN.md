@@ -2127,3 +2127,64 @@ P1 一条（Windows 两侧安装器都能静默覆盖对方的 `agentq` 入口�
 
 **未在本轮修、已记录**：P1 的 Windows 双安装器互检（需要 Windows 真机做行为验证）、`smoke/` 逐行
 假绿审计（只读了聚合逻辑与 01 的版本段）、`release.yml` 不跑测试套件因此「从未过 CI 的提交也能打 tag 发布」。
+
+### 2026-12-10 发布前的最后一道空档：tag 从来没被要求「测过」
+
+`ci.yml` 的触发是 `push: branches: [main]`、PR、dispatch；`release.yml` 与 `npm.yml` 的触发是
+`push: tags: ['v*']`。两套触发**没有交集**，于是发布链路上唯一被检查的是「版本常量与索引是否
+自洽」——一个从未进过 CI 的提交，只要改齐常量、补上索引行，就能被打成 tag 发布；有 `NPM_TOKEN`
+时 npm 会把它推上去。这是本轮五路审查里唯一一条「不需要任何缺陷就能发错东西」的路径，比具体
+代码 bug 更值得先补。
+
+补法不是「release 里跑一遍全量套件」（90 分钟，且与本机结果重复），而是**要求这个 SHA 有一份
+成功的 ci 运行**，用 API 自己的字段判定：
+
+- `gh api repos/<repo>/actions/workflows/ci.yml/runs?head_sha=<sha>` —— 必须用**完整** SHA，
+  短 SHA 会静默匹配 0 条（本轮实测）。
+- 常规形态是「main 与 tag 同时推」：发布此刻 ci 才刚起步，所以要先等。等待上限 90 分钟
+  （高于 ci 自己的超时），并留 3 分钟注册宽限——「还没有运行」与「刚推上去、运行尚未登记」
+  必须分开，否则正常发布会随机失败。
+- 三条分支都做了证据：成功（对着真 API 查 0.1.89 的 SHA，返回 `ci is green`）、失败（桩
+  返回 `completed failure`，退出 1）、无运行（对一个不存在的 SHA 真查，宽限期后退出 1 并点名
+  「never went through the suite」）。
+
+`smoke/01` 加了静态规则：两份决定「这个 tag 能不能发」的工作流都必须出现
+`actions/workflows/ci.yml/runs` 与 `head_sha`，且**注释里提到不算**（沿用同一套「散文不是读取」
+的匹配器，并做双向校准）。红证：删掉 release.yml 那一步，规则报出并判失败。
+
+为什么放在 `Enforce the changelog…` 之前而不是最前：便宜的自检（annotated tag、版本常量、
+索引）先跑，快速失败；最贵的等待放最后，只有前面都过了才等 CI。
+
+### 2026-12-10 续：另外两路审查的结论也落了地
+
+这一轮还有两份审查报告（三客户端一致性、文档与发布），它们的 P2 同样是「说法与实现之间」的
+裂缝，而不是崩溃：
+
+- **PowerShell 客户端的临时文件在 Unix 上是 `-rw-r--r--`。** `sshp.ps1` 早就把 `[File]::Open`
+  之后的那一步模式收窄了（注释写着「on a multi-user host "readable by everyone" is not the
+  contract this client states」），`agentq.ps1` 的 `New-TemporaryPath` 一处都没有——而它正是
+  `-E` ssh 日志、被捕获的远端 stderr、等待日志的落点。实测（pwsh 7.5.4 / macOS，umask 022）
+  修复前 `-rw-r--r--`、修复后 `-rw-------`，`smoke/12` 用 AST 把真实函数抽出来跑，红证是同一
+  用例从 0 失败变 1 失败。收窄用的是**能力探测**（反射找 `SetUnixFileMode` + 判 `OSVersion.Platform`），
+  不是 `$IsWindows`——后者在 PS 5.1 里是 `$null`，0.1.68 已经为此死过一次。
+- **文档说 `--version` 是纯本地的，实际它会先做本地配置与凭据校验。** 实测：`AGENTQ_CONFIG` 指向
+  UTF-16 BOM 配置、或 `AGENTQ_ASKPASS` 指向不存在的路径时，`agentq --version` 退 2 且不打印版本。
+  这一版改文档而不是改代码：把版本分发提到凭据解析之前会动两份客户端的启动顺序，而差分表
+  （`smoke/35`，119 例）只覆盖已有的形状——没有真机就不动它，先把说法改对。
+- **README 那段「green CI run 不是 tag 的门禁」现在本身就是错的**，因为这一版给它加上了门禁。
+  同批还改了：测试机最新版本（0.1.58 → Windows 服务端 0.1.86，并写明 0.1.87/0.1.88/0.1.90 的
+  同类改动未复验）、Windows `-Check` 只比字节（Windows 没有 POSIX 执行位，不能写成和 `--check`
+  完全同契约）、`verification-status` 的 Windows 一节限定到 0.1.86，以及把「2026-11-15 之前的历史
+  条目」改回短格式约定的真实起点 2026-10-15（`smoke/31` 的口径是 227 条里 137 条）。
+
+**一条方法论**：这四份报告里最有价值的两条（tag 门禁、临时文件模式）都不是「代码写错」，而是
+「一方声明了契约、另一方没有兑现」。这类缺陷不会让任何测试变红，只能靠**两边对着读**发现。
+
+**两个当场抓到的问题（都属「改门禁时最容易漏的那一类」）：**
+
+1. `smoke/12` 里我写了 `NOT-covered(needs-POSIX-modes)`——一个**新**理由。`smoke/01` 的规则会扫描
+   所有 smoke 脚本里能打印出的 `NOT-covered(<reason>)`，要求 ci.yml 的 Windows 作业都允许；新理由
+   直接让 Windows 作业变红。改用已允许的 `needs-non-Windows`。这是「新增分类词」的代价，规则本身
+   是对的——它抓住了我，而不是我抓住了它。
+2. `release.yml` 的 `timeout-minutes: 5`、`npm.yml` 的 `10`，而新加的等待上限是 90 分钟。若不动，
+   每次发布都会在 5 分钟处被杀，读起来像「门禁坏了」。两个作业都提到 100。

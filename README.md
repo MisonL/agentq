@@ -2,7 +2,7 @@
 
 Remote task queue over SSH, backed by [Pueue](https://github.com/Nukesor/pueue) 4.0.4.
 
-**Version:** 0.1.89 — the deployment unit (`skill/assets/`, 23 files) ships as one
+**Version:** 0.1.90 — the deployment unit (`skill/assets/`, 23 files) ships as one
 version; releases are tagged in git, indexed at the top of [`CHANGELOG.md`](CHANGELOG.md),
 and verified by the [`release.yml`](.github/workflows/release.yml) tag/version gate.
 
@@ -76,8 +76,11 @@ Both POSIX installers answer `--help` even when `HOME` is unset, and refuse to
 installers have no help switch at all — `-Help` fails parameter binding, so read
 the comment block at the top of each file instead.
 
-**Client** (Windows): `skill/assets/client/windows/install-client.ps1`, with the same
-`-Check` contract.
+**Client** (Windows): `skill/assets/client/windows/install-client.ps1`. Its `-Check`
+answers the same question as the POSIX `--check` — does the destination match the
+packaged bytes — but it compares SHA-256 over the file set, not modes: Windows has
+no POSIX execute bit, so the POSIX "an executable lost its bit" drift has no
+counterpart there.
 
 **Server**: stage the platform directory to the target host, then run the platform
 installer: `sh skill/assets/unix/install-agentq.sh` on Linux/macOS, or
@@ -109,7 +112,7 @@ Until a credential is configured, install from a **pinned checkout** of this
 repository (the tag must match the release you want; `main` moves):
 
 ```sh
-git clone --depth 1 --branch v0.1.89 https://github.com/MisonL/agentq.git
+git clone --depth 1 --branch v0.1.90 https://github.com/MisonL/agentq.git
 cd agentq && npm run verify:pack
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq --check
@@ -130,7 +133,7 @@ npx agentq-skill@<version> --dest ~/.agents/skills/agentq
 npx agentq-skill@<version> --dest ~/.agents/skills/agentq --check
 ```
 
-`<version>` is this release's version, `0.1.89`. (Written as a placeholder on
+`<version>` is this release's version, `0.1.90`. (Written as a placeholder on
 purpose: a literal `<package>@<digits>` reads as an SSH `user@host` to the
 host-identifier check, which is fail-closed and stays that way.)
 
@@ -191,18 +194,19 @@ nobody has seen before — is red), so a new gap cannot hide as a green check.
 The gate is by check name: a known check adding a further token is not
 distinguished.
 
-**A green CI run is not a gate on the tag.** `ci.yml` publishes only on
-`push` to `main`/`pull_request`, and GitHub skips branch-filtered runs for tag
-pushes, so pushing a tag starts `release` and `npm` immediately while the suite
-for that same commit may still be running — or may already be red. Measured
-2026-11-26: on v0.1.45 the three workflows started within five seconds of each
-other, and `ci` needs ~13 minutes. Both tag workflows do their own cheap
-checks (annotated tag, tag against every version constant, tarball against the
-index), and `npm.yml` refuses to publish without `NPM_TOKEN`, so nothing ships
-by accident — but "the suite was green" is a property of the COMMIT, and you
-have to look at it yourself before pushing the tag. Making the tag wait would
-mean triggering `release`/`npm` from `workflow_run` instead of `push`; that has
-not been done and is not claimed.
+**A tag must point at a commit the suite has already passed.** `ci.yml` runs on
+`push` to `main`, on `pull_request` and on `workflow_dispatch` — never on a tag
+— and GitHub skips branch-filtered runs for tag pushes, so pushing a tag starts
+`release` and `npm` while the suite for that same commit may still be running.
+Until 0.1.90 the two tag workflows only did cheap self-checks (annotated tag,
+tag against every version constant, tarball against the index), which meant a
+commit that had never gone through `ci` — not even on `main` — could be tagged
+and released as long as those records agreed with the tag. Both workflows now
+query the `ci` runs for the tagged SHA and refuse to continue unless one of them
+concluded `success`; the usual push is `main` and the tag together, so the step
+waits (up to 90 minutes) for the run that is just starting, and fails
+immediately when the SHA was never tested at all. Triggering `release`/`npm`
+from `workflow_run` instead of `push` is still not done and not claimed.
 
 **After changing anything under `skill/`, sync the whole directory** — it is the
 install source, and nothing keeps the two in step automatically:
@@ -250,8 +254,12 @@ proven and what is not. In particular:
 - **Dedicated test machines are verified; production is not.** Real remote
   service has been exercised end to end on machines named by the user for that
   purpose — a Linux server (install/upgrade, `status`/`submit`/`lookup`/`wait`/
-  `logs`/`remove`) and a Windows 10 client — most recently at 0.1.58, with the
-  queue surviving the upgrade. That is the whole of the claim. Production hosts,
+  `logs`/`remove`), a Windows 10 client (0.1.30 -> 0.1.42), and on 2026-12-09 a
+  Windows 10 server (0.1.30 -> 0.1.86: install, upgrade, protocol round trip,
+  rollback), with the queue surviving each upgrade. The Windows server work in
+  0.1.87/0.1.88/0.1.90 changed path predicates on that same installer and has
+  **not** been re-run on a real host, so 0.1.86 is the version with that
+  evidence. That is the whole of the claim. Production hosts,
   production credentials, TLS/shared-key setups, cross-host concurrency and
   behaviour under real operational interruption are **not** verified; neither is
   a Windows *server* install, GBK hosts, or .NET 4.5.2. Do not claim otherwise —
