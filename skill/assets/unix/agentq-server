@@ -6,7 +6,7 @@ program=${0##*/}
 # 部署单元的版本：`skill/assets/` 的 23 个文件是同一个版本，整体替换。与队列实现的
 # 版本无关——doctor 的 pueue=/pueued= 报的是 Pueue 的版本，本值由 doctor 以 agentq=
 # 报出，并与两处安装器、README.md 对账（smoke/01 的版本一致性规则）。
-agentq_version='0.1.90'
+agentq_version='0.1.91'
 # 所有 fail 调用的默认类别；锁竞争与 cancel 两类会显式覆盖它。
 agentq_default_failure_reason='protocol_error'
 group_name='agentq'
@@ -4435,7 +4435,18 @@ archive_removed_request() {
     tombstone=$(make_request_tombstone "$record") || return 1
 
     if [ -e "$tombstone_path" ]; then
-        existing_tombstone=$(read_request_tombstone "$request_id") || fail "invalid AgentQ request tombstone: $tombstone_path"
+        # rc=1 is GONE, not "invalid": the existence check above is not atomic
+        # with this read, and a lock-free peer can archive the same record in
+        # between.  Both fail closed (exit 2), but naming the wrong cause sends
+        # whoever reads the log after content that was never there.
+        existing_tombstone_status=0
+        existing_tombstone=$(read_request_tombstone "$request_id") ||
+            existing_tombstone_status=$?
+        case "$existing_tombstone_status" in
+            0) ;;
+            1) fail "AgentQ request tombstone vanished during archive: $request_id" ;;
+            *) fail "invalid AgentQ request tombstone: $tombstone_path" ;;
+        esac
         request_tombstone_matches_record "$existing_tombstone" "$record" || fail "AgentQ request tombstone conflicts with the active record: $request_id"
         tombstone=$existing_tombstone
     else
@@ -6249,8 +6260,19 @@ task_is_done() {
     jq -e '.status | has("Done")' >/dev/null 2>/dev/null
 }
 
-task_is_queued() {
-    jq -e '.status | has("Queued")' >/dev/null 2>/dev/null
+task_is_not_started() {
+    # Queued AND Stashed: neither has started, and both are REMOVABLE rather
+    # than killable.  Measured on pueue 4.0.4 (2026-12-14, sandbox, both states
+    # produced with the pueue CLI): `pueue remove` answers "Tasks removed from
+    # list" for a stashed task, `pueue kill` answers "The command failed for
+    # tasks: <id>".  So while this predicate only knew Queued, `cancel` on a
+    # stashed task fell through to kill, failed, and answered
+    # 4/cancellation_pending -- FOR EVER, because nothing ever changes a
+    # stashed task's state on its own, and the caller is told that 4 means
+    # "stop, do not retry".  A stashed task was simply uncancellable.
+    # Stashing is something a human does to a shared queue; AgentQ never does
+    # it, which is why this went unnoticed until it was measured.
+    jq -e '.status | (has("Queued") or has("Stashed"))' >/dev/null 2>/dev/null
 }
 
 task_succeeded() {
@@ -8165,7 +8187,7 @@ cancel_task() {
         write_cancellation_marker "$task_id" "$created_at" "$requested_at" pending
     fi
 
-    if task_is_queued <<<"$task"; then
+    if task_is_not_started <<<"$task"; then
         if run_pueue remove "$task_id" >/dev/null; then
             write_cancellation_marker "$task_id" "$created_at" "$requested_at" requested
             jq -cn --argjson task_id "$task_id" --arg requested_at "$requested_at" '{task_id: $task_id, action: "cancel_requested", cancellation_requested_at: $requested_at, cancellation_mode: "queued_removed"}'
@@ -8173,7 +8195,7 @@ cancel_task() {
         fi
 
         jq -cn --argjson task_id "$task_id" --arg requested_at "$requested_at" '{task_id: $task_id, state: "cancellation_pending", cancellation_requested_at: $requested_at}'
-        printf '%s: failed to remove the queued task; the cancellation request remains pending: %s\n' "$program" "$task_id" >&2
+        printf '%s: failed to remove the queued or stashed task; the cancellation request remains pending: %s\n' "$program" "$task_id" >&2
         return 4
     fi
 

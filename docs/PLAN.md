@@ -2188,3 +2188,38 @@ P1 一条（Windows 两侧安装器都能静默覆盖对方的 `agentq` 入口�
    是对的——它抓住了我，而不是我抓住了它。
 2. `release.yml` 的 `timeout-minutes: 5`、`npm.yml` 的 `10`，而新加的等待上限是 90 分钟。若不动，
    每次发布都会在 5 分钟处被杀，读起来像「门禁坏了」。两个作业都提到 100。
+
+### 2026-12-14 「取消不掉的 stash」：一个只有共享队列的人才会撞到的洞
+
+审查里那句「`task_is_queued` 忽略 `Stashed`/`Paused`」原先只是静态提醒——真去沙箱里造出这两种状态，
+才发现后果比提醒重得多：
+
+| 状态 | `pueue kill` | `pueue remove` | AgentQ `cancel`（修前） | 修后 |
+| --- | --- | --- | --- | --- |
+| Queued | 不做 | 成功 | 0，`queued_removed` | 同 |
+| Stashed | **失败** | **成功** | **4，`cancellation_pending`（永远）** | 0，`queued_removed` |
+| Running（已开始、组被暂停） | 成功 → `Killed` | 失败 | 0，`cancel_requested` | 同 |
+
+关键在「永远」：`4` 的契约是「停止、别重试」，而没有任何东西会自己改变 stash 任务的状态，所以被
+stash 的任务在 AgentQ 里**永久不可取消**，并且每次尝试都留下一个 `pending` 取消标记——它还会让
+之后的 `lookup` 也答 `cancellation_pending`。stash 是人对手头共享队列做的动作（AgentQ 自己从不
+stash），这正是它一直没被测到的原因：所有现有用例制造的「未开始」状态都是 `Queued`。
+
+修法是把判定改名并按语义扩大：`task_is_not_started` = `Queued` 或 `Stashed`。`Paused` 不动——
+实测它走 kill 是正确的（任务已开始，kill 后是 `Done/Killed`）。`smoke/03` 新增用例：自己造一个
+占住唯一槽位的 blocker，让受害者保持 `Queued`，再用 pueue CLI 把它 `stash`，然后 `cancel` 并
+断言 `queued_removed` + 任务从 Pueue 消失；用例还断言「受害者确实到过 `Stashed`」，否则它测的是
+别的路径（这条检查一贯的规矩）。红证：把判定改回只认 `Queued`，用例报
+`cancel of a STASHED task exited 4, expected 0`。
+
+同一轮把两处「说法与实现」的缝补上：归档路径把 tombstone 的 rc=1（已消失）与 2（内容非法）
+分开报（两者都 fail-closed，但点名的原因不同）；`--tail` 的幅值只在服务端判定这件事写进了契约，
+并说明差分表要求的是「两侧一致」而不是「两侧各自拦」，免得有人照 `--timeout` 的样子补齐一边。
+
+**附带抓到的一条：`smoke/07` 自己会「看错通道」。** 0.1.91 的第一次全量跑里，它在「响应丢失的 cancel」
+用例上报 `never took effect (queued=0)`，而单跑不复现。原因不是服务端：用例用 10 秒轮询**预先**判断
+目标走哪条取消路径（Queued → `pueue remove`，只剩 `lookup` 能确认；Running → `pueue kill`，只剩
+`status` 能确认），而任务可能在轮询与 cancel 之间真的启动，于是断言盯着一个按设计就不会有证据的
+通道。修法不是「重跑」，是让结论从证据里来：两个通道都查，打印是哪一个确认的（`lookup (removed/5)`
+或 `status (cancellation_requested_at)`），并在失败时把两条读到的原文都打出来。语义没有放松——这个
+用例要证的是「变更真的生效了，且只发了一次」，两条路径都满足；哪条路径是时序，不是契约。

@@ -1268,6 +1268,7 @@ jq -e '.reused == true' <<<"$replay_output" >/dev/null || {
         "$(jq -r '.cancellation_requested_at' <<<"$queued_cancel")" >&2
     exit 1
 }
+
 # The queued-cancel window is over.  End the blockers NOW rather than leaving
 # them to the EXIT trap: they are 300-second sleepers, the second starts the
 # moment the first ends, and the cases below submit tasks and wait for them
@@ -1460,6 +1461,87 @@ jq -e '.state == "removed"' <<<"$queued_lookup" >/dev/null || {
     printf 'lookup after queued_removed did not report removed: %s\n' "$queued_lookup" >&2
     exit 1
 }
+
+# --- a STASHED task must be removable, not killed (measured 2026-12-14)
+#
+# `Stashed` is a state AgentQ never creates -- stashing is something a human
+# does to a queue it also uses -- and the removable predicate used to know only
+# `Queued`.  So `cancel` on a stashed task fell through to `pueue kill`, which
+# refuses it ("The command failed for tasks: <id>" on pueue 4.0.4) while
+# `pueue remove` takes it ("Tasks removed from list"), and the answer was
+# 4/cancellation_pending FOR EVER: nothing changes a stashed task's state on
+# its own, and the caller is told that 4 means "stop, do not retry".  The task
+# was simply uncancellable, and every attempt left a pending cancellation
+# marker that makes later lookups answer cancellation_pending too.
+#
+# This case runs after the queued case has asserted its own wait/lookup and
+# after that case's blockers are gone, so it creates its own slot holder: a
+# victim has to be Queued first, because Pueue cannot stash a task that has
+# started (measured 2026-12-14: `stash` on a Running task answers exit 1 for
+# that task id).  The blocker is ended before the case returns, because the
+# cases below submit tasks and wait for them.
+stash_blocker_before=$blocker_started_id
+add_blocker
+stash_blocker_id=$blocker_started_id
+stash_request_id="${request_id}-stashed"
+if ! stash_submit=$("$server" submit --workdir "$work" --label smoke-stashed \
+        --request-id "$stash_request_id" -- sleep 60); then
+    printf '%s\n' 'submit for the stashed-cancel case failed' >&2
+    exit 1
+fi
+stash_task_id=$(jq -er '.task_id' <<<"$stash_submit") || {
+    printf 'stashed-cancel submit returned no task_id: %s\n' "$stash_submit" >&2
+    exit 1
+}
+cleanup_task_ids="$cleanup_task_ids $stash_task_id"
+stash_queued=0
+for _ in $(seq 1 10); do
+    if task_shows_queued "$stash_task_id"; then
+        stash_queued=1
+        break
+    fi
+    sleep 0.5
+done
+if [ "$stash_queued" -ne 1 ]; then
+    printf 'the stashed-cancel victim never reached Queued (state %s); the stashed-cancel path was NOT exercised\n' \
+        "$(task_status_name "$stash_task_id")" >&2
+    exit 1
+fi
+if ! PUEUE_CONFIG_PATH="$runtime_home/config/pueue.yml" \
+        "$runtime_home/pueue" stash "$stash_task_id" >/dev/null 2>&1; then
+    printf 'pueue refused to stash the case victim %s\n' "$stash_task_id" >&2
+    exit 1
+fi
+stash_state=$(task_status_name "$stash_task_id")
+if [ "$stash_state" != Stashed ]; then
+    printf 'the victim did not reach Stashed (state %s); the assertion below would test nothing\n' \
+        "$stash_state" >&2
+    exit 1
+fi
+stash_cancel_status=0
+stash_cancel=$("$server" cancel "$stash_task_id" 2>"$work/stashed-cancel.err") || stash_cancel_status=$?
+if [ "$stash_cancel_status" -ne 0 ]; then
+    printf 'cancel of a STASHED task exited %s, expected 0 -- a stashed task is removable, not killable: %s\n' \
+        "$stash_cancel_status" "$(head -1 "$work/stashed-cancel.err")" >&2
+    exit 1
+fi
+jq -e '.action == "cancel_requested" and .cancellation_mode == "queued_removed"' <<<"$stash_cancel" >/dev/null || {
+    printf 'cancel of a stashed task did not report queued_removed: %s\n' "$stash_cancel" >&2
+    exit 1
+}
+for _ in $(seq 1 20); do
+    [ "$(task_status_name "$stash_task_id")" = Absent ] && break
+    sleep 0.5
+done
+if [ "$(task_status_name "$stash_task_id")" != Absent ]; then
+    printf 'the stashed task was still listed after its cancel reported a confirmed removal\n' >&2
+    exit 1
+fi
+# Free the slot for the cases below.  `add_blocker` already registered this id
+# for the EXIT trap, so ending it here only moves the cleanup earlier.
+if [ "$stash_blocker_id" != "$stash_blocker_before" ] && [ -n "$stash_blocker_id" ]; then
+    end_raw_task "$stash_blocker_id"
+fi
 
 # Clean up every task this case created.  `remove` is what archives the request
 # record; leaving the records behind would let them accumulate on a long-lived

@@ -639,40 +639,58 @@ fi
 # `lookup` resolves the request through its tombstone.  Asserting on `status`
 # here failed for exactly that reason -- the task was gone, which is the
 # cancel working, not failing.
-cancel_confirmed=0
+cancel_confirmed=''
+lookup_probe=''; lookup_probe_status=0
+status_probe=''; status_probe_status=0
 for _ in $(seq 1 20); do
     # Capture first, then match.  `lookup` on a removed request exits 5 by
     # design, and this script runs under `set -o pipefail`, so `lookup | jq`
     # reports the PIPELINE as failed even when jq matched -- the confirmation
     # then reads as "never took effect".  Measured.  Splitting the two steps is
     # the same shape section 6 already uses for its removed-path assertions.
-    if [ "$cancel_target_was_queued" -eq 1 ]; then
-        cancel_probe=''; cancel_probe_status=0
-        cancel_probe=$(run_client lookup "${interrupt_request_id}-cancel" 2>/dev/null) \
-            || cancel_probe_status=$?
-        if [ "$cancel_probe_status" -eq 5 ] &&
-            jq -e '.state == "removed"' <<<"$cancel_probe" >/dev/null 2>&1; then
-            cancel_confirmed=1
-            break
-        fi
-    else
-        cancel_probe=''; cancel_probe_status=0
-        cancel_probe=$(run_client status 2>/dev/null) || cancel_probe_status=$?
-        if [ "$cancel_probe_status" -eq 0 ] &&
-            jq -e --argjson id "$cancel_target_id" \
-                '.tasks[($id|tostring)].agentq.cancellation_requested_at != null' \
-                <<<"$cancel_probe" >/dev/null 2>&1; then
-            cancel_confirmed=1
-            break
-        fi
+    lookup_probe=''; lookup_probe_status=0
+    lookup_probe=$(run_client lookup "${interrupt_request_id}-cancel" 2>/dev/null) \
+        || lookup_probe_status=$?
+    if [ "$lookup_probe_status" -eq 5 ] &&
+        jq -e '.state == "removed"' <<<"$lookup_probe" >/dev/null 2>&1; then
+        cancel_confirmed=lookup
+        break
+    fi
+    status_probe=''; status_probe_status=0
+    status_probe=$(run_client status 2>/dev/null) || status_probe_status=$?
+    if [ "$status_probe_status" -eq 0 ] &&
+        jq -e --argjson id "$cancel_target_id" \
+            '.tasks[($id|tostring)].agentq.cancellation_requested_at != null' \
+            <<<"$status_probe" >/dev/null 2>&1; then
+        cancel_confirmed=status
+        break
     fi
     sleep 0.5
 done
-if [ "$cancel_confirmed" -ne 1 ]; then
-    printf 'the cancel whose response was lost never took effect for request %s (queued=%s)\n' \
-        "${interrupt_request_id}-cancel" "$cancel_target_was_queued" >&2
+if [ -z "$cancel_confirmed" ]; then
+    # Both channels are tried, and BOTH are reported, because which one carries
+    # the confirmation is not the caller's choice: a target that was still
+    # Queued leaves Pueue outright (only `lookup` can see it), and one that had
+    # started stays visible as Done/Killed with the marker (only `status` can
+    # see it).  Deciding the channel up front from a 10-second poll made this
+    # case fail when the target started between the poll and the cancel --
+    # measured in the full-suite run of 0.1.91 (cancel itself exited 255 with
+    # the response lost, and the case then looked at the wrong channel).  What
+    # this case asserts is "the mutation took effect and was made exactly once",
+    # which is true for both paths; the path is timing, not contract.
+    printf 'the cancel whose response was lost never took effect for request %s (queued=%s lookup_status=%s lookup=%s status_status=%s status=%s cancel_status=%s)\n' \
+        "${interrupt_request_id}-cancel" "$cancel_target_was_queued" \
+        "$lookup_probe_status" "$(printf '%s' "${lookup_probe:-<empty>}" | head -c 300)" \
+        "$status_probe_status" "$(printf '%s' "${status_probe:-<empty>}" | head -c 300)" \
+        "$cancel_interrupt_status" >&2
     exit 1
 fi
+# Which channel answered is part of the record: if a future change makes the
+# lost-response cancel always land on one path, that is worth seeing.
+case "$cancel_confirmed" in
+lookup) printf 'lost-response cancel confirmed through lookup (removed/5)\n' ;;
+status) printf 'lost-response cancel confirmed through status (cancellation_requested_at)\n' ;;
+esac
 
 # --- 8c. a safe operation retries through a transient interruption ---------
 #

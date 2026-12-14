@@ -215,6 +215,14 @@ numeric_env AGENTQ_PLATFORM_PROBE_TIMEOUT status
 numeric_env AGENTQ_PLATFORM_PROBE_CACHE_TTL status
 
 # --- --tail: shape, leading zeros, magnitude, the `all` keyword -------------
+#
+# What this loop asserts is AGREEMENT, not bounding: both clients must give the
+# same answer for the same input, and today both accept any magnitude and
+# forward it to ssh (the 2147483647 bound lives in the server only --
+# skill/references/contract.md says so explicitly, and smoke/01's parity rules
+# do not require a client-side bound).  So do NOT "fix" a large value here by
+# adding a client-side bound on one side: that is the asymmetry this table
+# exists to catch, and it would turn every value in 2147483648.. on red.
 for value in 0 00 000 007 5 2147483647 2147483648 99999999999999999999 -1 all ALL ''; do
     run_case "--tail [${value}]" -- logs 1 --tail "$value"
 done

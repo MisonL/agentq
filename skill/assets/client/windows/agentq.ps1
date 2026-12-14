@@ -19,6 +19,21 @@ $script:Program = Split-Path -Leaf $PSCommandPath
 # every `exit <probe code>`) keep their exact codes -- measured for the launcher
 # on real PS 5.1.  Setting $script:Program first keeps the prefix right even
 # when the throw predates the later assignments.
+#
+# KNOWN BOUNDARY -- hard termination leaves its temporary files behind.  The
+# POSIX clients install `trap ... cleanup_client_runtime; exit 130` for
+# HUP/INT/TERM, so a supervisor killing the client removes the whole 0700
+# temporary directory.  PowerShell has no equivalent that this client can rely
+# on: `trap` does not intercept `exit`, and on pwsh-on-Unix SIGTERM ends the
+# process without running a `finally` (measured 2026-12-10 in a review: the
+# POSIX twin delivered 130 and no residue under the same signal, this client
+# delivered 143 and left `agentq-ssh-*.tmp` in the shared temporary directory).
+# Two things keep that boundary from becoming a hole, and both are asserted
+# rather than assumed: New-TemporaryPath narrows each file to 0600 on Unix
+# (smoke/12 runs the real function and checks the mode), and the files carry
+# ssh diagnostics and the remote command's stderr -- not credentials.  Reclaiming
+# by PID prefix was considered and rejected: it would delete another concurrent
+# session's live files for the same reason it would delete a stale one.
 trap {
     [Console]::Error.WriteLine("$($script:Program): $($_.Exception.Message)")
     exit 2
@@ -203,7 +218,7 @@ $script:PlatformProbeCacheTtl = if (![string]::IsNullOrEmpty($env:AGENTQ_PLATFOR
 }
 # Kept in step with the four version constants smoke/01 pins; the client
 # carries its own copy because --version must answer without an SSH round trip.
-$script:ClientVersion = "0.1.90"
+$script:ClientVersion = "0.1.91"
 # --stdin-script's payload must fit in ONE argv element on the TARGET, so the
 # cap follows the target's Pueue command ceiling, not this machine's platform: a
 # unix target takes up to 100000 base64 characters (the POSIX twin's
