@@ -2590,14 +2590,44 @@ done
 # does not satisfy it.  Same prose-is-not-a-read matcher as above.
 release_gate_ci_green=missing
 release_gate_ci_gaps=0
+# The query itself moved into scripts/require-green-ci.sh on 2026-12-14 (two
+# copies of that logic -- one per tag workflow -- had already started to drift:
+# the inline version called a runner-cancelled job "did not succeed", which
+# reads like a code failure).  So the WIRING is what this rule pins now: each
+# tag workflow must call the shared script with the tagged commit, and the
+# script must still ask the API about that commit's ci runs.  A workflow that
+# merely mentions "ci" in prose, or a script nobody calls, fails.
+release_gate_gate_script='scripts/require-green-ci.sh'
+release_gate_ci_script_ok=0
+if [ -f "$root/$release_gate_gate_script" ] &&
+    release_gate_reads "$root/$release_gate_gate_script" 'actions/workflows/ci.yml/runs' 'head_sha'; then
+    release_gate_ci_script_ok=1
+fi
 for release_gate_candidate in "$release_gate_workflow" "$root/.github/workflows/npm.yml"; do
-    if release_gate_reads "$release_gate_candidate" 'actions/workflows/ci.yml/runs' 'head_sha'; then
+    if [ "$release_gate_ci_script_ok" -eq 1 ] &&
+        release_gate_reads "$release_gate_candidate" "$release_gate_gate_script" '"$GITHUB_SHA"'; then
         continue
     fi
     printf 'release-gate FAILED (%s does not require a green ci run for the tagged commit; a tag on a commit the suite never saw would release)\n' \
         "$(basename "$release_gate_candidate")" >&2
     release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
 done
+# Two-way calibration for the wiring half: a comment naming the script must NOT
+# count, and the real `run:` line must.
+release_gate_ci_fixture=$(mktemp "${TMPDIR:-/tmp}/agentq-release-ci.XXXXXX")
+printf '%s\n' '# sh scripts/require-green-ci.sh "$GITHUB_SHA" in a comment must not count' >"$release_gate_ci_fixture"
+printf '%s\n' 'run: echo "sh scripts/require-green-ci.sh $GITHUB_SHA"  # documents it, runs nothing' >>"$release_gate_ci_fixture"
+if release_gate_reads "$release_gate_ci_fixture" "$release_gate_gate_script" '"$GITHUB_SHA"'; then
+    printf '%s\n' 'release-gate FAILED (its ci-gate wiring matcher accepts a comment-only mention)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+printf '%s\n' 'run: sh scripts/require-green-ci.sh "$GITHUB_SHA"' >>"$release_gate_ci_fixture"
+if ! release_gate_reads "$release_gate_ci_fixture" "$release_gate_gate_script" '"$GITHUB_SHA"'; then
+    printf '%s\n' 'release-gate FAILED (its ci-gate wiring matcher rejects the real run line)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+rm -f "$release_gate_ci_fixture"
+
 # Two-way calibration: a comment naming the endpoint must NOT count, and the
 # real `gh api` line must.
 release_gate_ci_fixture=$(mktemp "${TMPDIR:-/tmp}/agentq-release-ci.XXXXXX")

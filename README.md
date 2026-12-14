@@ -2,7 +2,7 @@
 
 Remote task queue over SSH, backed by [Pueue](https://github.com/Nukesor/pueue) 4.0.4.
 
-**Version:** 0.1.91 — the deployment unit (`skill/assets/`, 23 files) ships as one
+**Version:** 0.1.92 — the deployment unit (`skill/assets/`, 23 files) ships as one
 version; releases are tagged in git, indexed at the top of [`CHANGELOG.md`](CHANGELOG.md),
 and verified by the [`release.yml`](.github/workflows/release.yml) tag/version gate.
 
@@ -112,7 +112,7 @@ Until a credential is configured, install from a **pinned checkout** of this
 repository (the tag must match the release you want; `main` moves):
 
 ```sh
-git clone --depth 1 --branch v0.1.91 https://github.com/MisonL/agentq.git
+git clone --depth 1 --branch v0.1.92 https://github.com/MisonL/agentq.git
 cd agentq && npm run verify:pack
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq
 node bin/agentq-skill.js --dest ~/.agents/skills/agentq --check
@@ -133,7 +133,7 @@ npx agentq-skill@<version> --dest ~/.agents/skills/agentq
 npx agentq-skill@<version> --dest ~/.agents/skills/agentq --check
 ```
 
-`<version>` is this release's version, `0.1.91`. (Written as a placeholder on
+`<version>` is this release's version, `0.1.92`. (Written as a placeholder on
 purpose: a literal `<package>@<digits>` reads as an SSH `user@host` to the
 host-identifier check, which is fail-closed and stays that way.)
 
@@ -205,7 +205,18 @@ and released as long as those records agreed with the tag. Both workflows now
 query the `ci` runs for the tagged SHA and refuse to continue unless one of them
 concluded `success`; the usual push is `main` and the tag together, so the step
 waits (up to 90 minutes) for the run that is just starting, and fails
-immediately when the SHA was never tested at all. Triggering `release`/`npm`
+immediately when the SHA was never tested at all.
+
+That check distinguishes a failure from an accident, because the two need
+different answers. A job that really concluded `failure` stops the release —
+rerunning would only hide a result. A job that was `cancelled` before it ever
+started (measured 2026-12-14: the macOS job of a tag push had no runner, never
+ran a step, and was cancelled 15 minutes later) is not a test result, so the
+release keeps waiting and `ci-rerun-cancelled.yml` reruns the cancelled jobs
+for it — at most twice, and only when nothing in that run actually failed.
+When CI turns green the same workflow resumes the `release`/`npm` runs that had
+stopped at the gate, since a tag push is a one-shot event and nothing else
+would retrigger them. Triggering `release`/`npm`
 from `workflow_run` instead of `push` is still not done and not claimed.
 
 **After changing anything under `skill/`, sync the whole directory** — it is the

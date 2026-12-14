@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.92](https://github.com/MisonL/agentq/releases/tag/v0.1.92)**（2026-12-14）— 发布门禁搬进一个脚本并分清了「真的失败」与「runner 取消」；新增自动重跑，取消的执行会自愈，CI 变绿后自动续跑那两条发布工作流。
 - **[v0.1.91](https://github.com/MisonL/agentq/releases/tag/v0.1.91)**（2026-12-14）— 被 stash 的任务此前永远取消不掉（退 4、`cancellation_pending`，而 4 的意思是「别再重试」）；`--tail` 幅值只在服务端的取捨写进契约，避免有人「顺手补齐」一边。
 - **[v0.1.90](https://github.com/MisonL/agentq/releases/tag/v0.1.90)**（2026-12-10）— tag 终于必须指向一个「测过」的提交；PowerShell 客户端的临时文件在 Unix 上不再对本机所有用户可读；四处文档说法与代码对齐。
 - **[v0.1.89](https://github.com/MisonL/agentq/releases/tag/v0.1.89)**（2026-12-10）— 几个「失败被折叠成假成功」的出口：`remove` 的并发归档、请求锁的良性竞争、安装器的备份标志与退出码，以及会让门禁自己失明的三处检查。
@@ -119,6 +120,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-14  发布门禁从两份 workflow 的内联脚本搬进 `scripts/require-green-ci.sh`，并**区分三种结局**：成功继续；有作业真的 `failure`（重跑只会掩盖结果）立即失败；只有作业被 `cancelled`（0.1.91 那次 macOS 作业 `steps=0`、无 runner 名）则继续等到上限——这正是 0.1.90 的内联版本做不到的，它把取消一律叫「did not succeed」，读起来像代码坏了。新增 `.github/workflows/ci-rerun-cancelled.yml`：仅当整次运行里没有任何作业 `failure`、且该 SHA 是它分支上最新的 ci 运行时自动重跑被取消的作业（最多两次）；ci 变绿后，把因门禁失败而停在半路的 `release`/`npm` 运行自动续跑（打 tag 是一次性事件，没有别的东西会重新触发它们）。
+  |  `./smoke/31` 用假 `gh` 跑**真实脚本**六条分支：green→0、never-ran→「never went through the suite」、still-running→超时、real-failure→「really FAILED」、only-cancelled→「CANCELLED job」并等待、mixed→按失败处理、failure-without-jobs→按失败处理（这条用例当场抓到我自己写的分类 bug：空作业列表曾被当成「只有取消」）；输入守卫 `abc1234`/`7ZZZ`/`'` 退 2 且**不发任何查询**。红证：把「取消」折进「失败」→ 1 条用例变红；`smoke/01` 的接线规则双向校准（把 workflow 的 `run:` 改成 echo 掉同一句话 → 红；把脚本里的 `head_sha` 去掉 → 两份 workflow 各报一条）
 2026-12-14  `cancel` 现在能取消 **Stashed** 任务。可移除判定原先只认 `Queued`，于是 stash 过的任务落到 `pueue kill`，而 kill 对它有义务拒绝（pueue 4.0.4 实测：`kill` → `The command failed for tasks: <id>`，`remove` → `Tasks removed from list`）；结果是一直 `4/cancellation_pending`，而 4 的契约含义是「停止、别重试」——任务永远取消不掉，每次尝试还留下一个 pending 取消标记，让后续 lookup 也答 `cancellation_pending`。stash 是人对手头共享队列做的动作，AgentQ 自己从不做，所以一直没被发现。顺带：`smoke/07` 的「响应丢失的 cancel 是否真的生效」不再用 10 秒轮询**预先**决定该看哪个通道——任务可能在轮询与 cancel 之间真的启动，于是用例看错了通道并报「never took effect」（0.1.91 的全量跑里出现过一次，单跑不复现）；现在两个通道都查，并打印是哪一个给出了确认。归档时读取 tombstone 若撞上「已被并发的无锁读者移走」，现在报 `vanished during archive` 而不是 `invalid`；`--tail` 的幅值判定「只在服务端」这个刻意取舍写进了 `references/contract.md`（差分表要求两侧一致，不要求两侧各自拦幅值，避免有人照 `--timeout` 的样子补一边把表弄红）；PowerShell 客户端被硬终止时残留临时文件写成显式已知边界（POSIX 有 `trap`，PS 没有可靠对偶；残留文件自 0.1.90 起是 0600）。
   |  `./run-tests.sh` → 35 ran, 1 failed（`31` 打 tag 前必然红）；`smoke/03` 新增 stash 用例，红证为把判定改回只认 `Queued` 时的 `cancel of a STASHED task exited 4, expected 0`；沙箱实测修复前后对照 `rc=4` / `rc=0 + cancellation_mode=queued_removed`，且 `wait` 随后答 `5/removed`；`smoke/07` 单跑 rc=0 并打印 `lost-response cancel confirmed through lookup (removed/5)`
 2026-12-10  `release.yml` 与 `npm.yml` 现在要求 tag 指向的提交有一份**成功**的 `ci` 运行记录：`ci.yml` 只对分支推送/PR/dispatch 触发，从不响应 tag，所以「发布」与「测过」之间此前没有任何绑定——一个连 `main` 都没上过的提交，只要版本常量与 changelog 索引自洽，就能打 tag 并发布（有 token 时 npm 照发）。常规形态是 `main` 与 tag 同时推、ci 此刻刚起步，所以这一步会等（上限 90 分钟），而「这个 SHA 从来没跑过」立刻失败。PowerShell 客户端的 `New-TemporaryPath` 补上了 Unix 文件模式收窄（`sshp.ps1` 早有、`agentq.ps1` 漏了）：umask 022 下 ssh `-E` 诊断与被捕获的远端 stderr 曾是 `-rw-r--r--`。文档四处对齐：README 的 tag 门禁段（它此前写着「不是门禁」）、测试机最新版本（0.1.58 → Windows 服务端 0.1.86 并注明 0.1.87 起未复验）、Windows `-Check` 只比字节不比执行位、`SKILL.md` 的 `--version`「仍会先做本地配置/凭据校验」。

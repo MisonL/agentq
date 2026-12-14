@@ -298,6 +298,113 @@ if [ "$cal" != ok ]; then
     failures=$((failures + 1))
 fi
 
+# --- the ci gate: every branch, against a stubbed API ------------------------
+#
+# scripts/require-green-ci.sh is what release.yml and npm.yml run before they do
+# anything irreversible, and it has FOUR outcomes that must not collapse into
+# each other.  The one that matters here is the pair the inline version could
+# not tell apart: a job that really FAILED (stop; rerunning would hide a real
+# result) and a job that was CANCELLED before it started (keep waiting; a
+# runner-level cancellation is not a test result -- measured 2026-12-14 on the
+# 0.1.91 tag, where macos had steps=0 and no runner name).
+#
+# This drives the REAL script with a fake `gh` on PATH, so every decision is
+# taken by the shipped code.  No network, no API token.
+gate_root=$(mktemp -d "${TMPDIR:-/tmp}/agentq-ci-gate.XXXXXX")
+gate_bin="$gate_root/bin"
+gate_data="$gate_root/data"
+mkdir -p "$gate_bin" "$gate_data"
+cat >"$gate_bin/gh" <<'GATEEOF'
+#!/bin/sh
+# Answers the two shapes the gate asks for, from files provided by the caller.
+printf '%s\n' "$*" >>"$GATE_DATA/calls.log"
+case "$*" in
+    *"actions/workflows/ci.yml/runs?head_sha="*) cat "$GATE_DATA/runs.txt" 2>/dev/null || true ;;
+    *"actions/runs/"*"/jobs?per_page=100"*)
+        rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
+        cat "$GATE_DATA/jobs-$rid.txt" 2>/dev/null || true ;;
+    *) echo "gate-stub: unhandled gh invocation: $*" >&2; exit 99 ;;
+esac
+GATEEOF
+chmod +x "$gate_bin/gh"
+gate_sha=$(printf '%040d' 7)
+
+# gate_case <label> <expected-rc> <expected-fragment> <runs-bytes> [jobs-run-id jobs-bytes]
+gate_case() {
+    local label=$1 expected=$2 fragment=$3 runs=$4
+    shift 4
+    rm -f "$gate_data"/*.txt "$gate_data/calls.log"
+    printf '%b' "$runs" >"$gate_data/runs.txt"
+    while [ $# -gt 1 ]; do
+        printf '%b' "$2" >"$gate_data/jobs-$1.txt"
+        shift 2
+    done
+    local out='' rc=0
+    out=$(GATE_DATA="$gate_data" PATH="$gate_bin:$PATH" GITHUB_REPOSITORY=owner/name \
+        REQUIRE_CI_WAIT_SECONDS=4 REQUIRE_CI_GRACE_SECONDS=1 REQUIRE_CI_POLL_SECONDS=1 \
+        sh "$root/scripts/require-green-ci.sh" "$gate_sha" 2>&1) || rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+        fail "ci gate [${label}]: exit ${rc}, expected ${expected}: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+        return
+    fi
+    # `case`, not `printf | grep -q`: under pipefail a quiet grep that finds its
+    # match exits early, the writer takes SIGPIPE, and the PIPELINE reports 143
+    # -- a found match read as absent.  Same trap this file warns about above.
+    case "$out" in
+    *"$fragment"*) ;;
+    *) fail "ci gate [${label}]: output does not contain '${fragment}': $(printf '%s' "$out" | tail -1 | cut -c1-160)" ;;
+    esac
+}
+
+gate_case green 0 'ci is green for' '11\tcompleted\tsuccess\n'
+gate_case never-ran 1 'never went through the suite' ''
+gate_case still-running 1 'no successful ci run for' '11\tin_progress\t\n'
+gate_case real-failure 1 'really FAILED' '11\tcompleted\tfailure\n' 11 'linux\tfailure\nwindows\tsuccess\n'
+gate_case only-cancelled 1 'CANCELLED job' '11\tcompleted\tfailure\n' 11 'macos\tcancelled\nlinux\tsuccess\n'
+# A mixed run must read as a failure, not as the flake: one real failure is a
+# result even when another job was cancelled.
+gate_case mixed-cancelled-then-failed 1 'really FAILED' '11\tcompleted\tfailure\n' \
+    11 'macos\tcancelled\nlinux\tfailure\n'
+# No job list at all (the API answered for the run, jobs not yet materialised):
+# the run is completed + failure, so it must NOT be treated as green, and it
+# must not be silently called a cancellation either.
+gate_case failure-without-jobs 1 'really FAILED' '11\tcompleted\tfailure\n' 11 ''
+# Inputs that cannot be answered at all are refused before any query is made.
+for gate_bad in abc1234 7ZZZ "'"; do
+    rm -f "$gate_data/calls.log"
+    rc=0
+    GATE_DATA="$gate_data" PATH="$gate_bin:$PATH" GITHUB_REPOSITORY=owner/name \
+        sh "$root/scripts/require-green-ci.sh" "$gate_bad" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ]; then
+        fail "ci gate: a sha of [${gate_bad}] exited ${rc}, expected 2 (unanswerable input)"
+    fi
+    if [ -f "$gate_data/calls.log" ]; then
+        fail "ci gate: a sha of [${gate_bad}] still queried the API (nothing should be asked)"
+    fi
+done
+# The gate must not accept a run that succeeded for ANOTHER commit: the stub
+# answers by head_sha, so this is really asserting that the script passes the
+# sha it was given.
+rm -f "$gate_data"/*.txt
+gate_sha_before=$gate_sha
+printf '11\tcompleted\tsuccess\n' >"$gate_data/runs.txt"
+: >"$gate_data/calls.log"
+GATE_DATA="$gate_data" PATH="$gate_bin:$PATH" GITHUB_REPOSITORY=owner/name REQUIRE_CI_POLL_SECONDS=1 \
+    sh "$root/scripts/require-green-ci.sh" "$gate_sha" >/dev/null 2>&1 || fail "ci gate: the green case failed on the second run"
+if ! grep -q "head_sha=$gate_sha_before" "$gate_data/calls.log"; then
+    fail "ci gate: the query did not carry the sha it was given"
+fi
+# Per-job conclusions must be REQUESTED: a gate that only reads the run's
+# aggregate conclusion cannot tell a cancellation from a failure, which is the
+# whole reason this script exists.  Checked on the SOURCE, because the green
+# path legitimately returns before it ever asks (it does not need the jobs).
+if ! grep -q 'jobs?per_page=100' "$root/scripts/require-green-ci.sh"; then
+    fail 'ci gate: the script never asks for per-job conclusions'
+fi
+# ... and the behavioural half is the `real-failure` case above: it can only
+# report "really FAILED" by having read the job list.
+rm -rf "$gate_root"
+
 if [ "$failures" -ne 0 ]; then
     printf 'changelog-and-tags: %s failure(s)\n' "$failures" >&2
     exit 1
