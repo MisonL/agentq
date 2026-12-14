@@ -2247,3 +2247,24 @@ stash），这正是它一直没被测到的原因：所有现有用例制造的
 SHA」「必须问每作业结论」；红证是把「取消」折进「失败」后 1 条用例变红。`smoke/01` 的接线规则
 改成双向校准：workflow 里把 `run:` 改成 echo 掉同一句话 → 红；脚本里去掉 `head_sha` → 两份
 workflow 各报一条。**这条规则现在测的是「谁被调用、调用时带了什么」，而不只是「某处出现过这个词」。**
+
+### 2026-12-14 我自己引入的那个 404
+
+0.1.92 的修复工作流上线后第一次真实触发就红了，而且红在**最应该安静的那条路径**上：ci 已经绿、没有
+`release`/`npm` 需要续跑，本该什么都不做。日志是 `rerunning release run null` +
+`gh: Not Found (HTTP 404)`。
+
+原因是我用 `[.workflow_runs[] | select(.conclusion == "failure")][0] | "\(.id) \(.run_attempt)"`
+取运行 id：空数组时 `[0]` 是 `null`，而**字符串插值会把 `null` 渲染成 `"null"`**——一个非空字符串，
+于是通过了 `[ -n "$run" ]` 的检查，变成 `/runs/null/rerun`。两层修：jq 改成
+`if length == 0 then empty else … end`；取回的 id 再做一次数字校验。教训是「空集合」在 jq 里
+有两个假值形态（`null` 与 `"null"`），而 shell 的 `-n` 只认后者。
+
+顺带把这段逻辑从 workflow 内联搬进 `scripts/ci-repair.sh`。**这不是为了整洁**：内联在 YAML 里的
+逻辑无法被 `smoke/` 驱动，而这次缺陷的形状恰恰是「一条应当无事发生的路径报了错」——只有把
+「没有可续跑的运行」当成一个用例，它才会变红。现在 `smoke/31` 有十条这样的用例，红证是删掉
+数字校验后 `null-run-id` 立刻失败。
+
+一条同族记录：`smoke/31` 里我两次写出 `printf … | grep -q`，两次都被 `smoke/01` 的
+「quiet grep + pipefail」规则抓住（grep 命中即退出 → 写端 SIGPIPE → 管道 143 → 命中被读成缺席）。
+最终改成 `case` 匹配，并抽了一个 `contains_line`。**规则抓到了我两次，这比它抓不到更值得记。**

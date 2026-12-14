@@ -2642,6 +2642,20 @@ if ! release_gate_reads "$release_gate_ci_fixture" 'actions/workflows/ci.yml/run
     release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
 fi
 rm -f "$release_gate_ci_fixture"
+# The repair workflow must CALL its script too, for the same reason: logic that
+# lives in two places drifts, and logic inline in YAML cannot be driven by a
+# test.  Calibrated the same way (a comment that names the script is not a call).
+if ! release_gate_reads "$root/.github/workflows/ci-rerun-cancelled.yml" 'scripts/ci-repair.sh' 'run: sh'; then
+    printf 'release-gate FAILED (ci-rerun-cancelled.yml does not call scripts/ci-repair.sh; inline repair logic cannot be tested)\n' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+release_gate_repair_fixture=$(mktemp "${TMPDIR:-/tmp}/agentq-repair-c.XXXXXX")
+printf '%s\n' '# run: sh scripts/ci-repair.sh would be the call' >"$release_gate_repair_fixture"
+if release_gate_reads "$release_gate_repair_fixture" 'scripts/ci-repair.sh' 'run: sh'; then
+    printf 'release-gate FAILED (its repair-wiring matcher accepts a comment-only mention)\n' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+rm -f "$release_gate_repair_fixture"
 release_gate_gaps=$((release_gate_gaps + release_gate_ci_gaps))
 [ "$release_gate_ci_gaps" -ne 0 ] || release_gate_ci_green=asserted
 

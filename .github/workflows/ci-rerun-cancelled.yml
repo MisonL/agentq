@@ -4,23 +4,17 @@ name: ci-rerun-cancelled
 # Measured 2026-12-14 on the 0.1.91 tag push: the macos job of the ci run for
 # that commit went from `started` to `cancelled` with `steps=0` and NO runner
 # name -- the runner was never assigned, or was cancelled at the runner level.
-# The ci workflow's conclusion is `failure` either way, so `release` and `npm`
-# refused to release (that is scripts/require-green-ci.sh doing its job) and a
-# human had to rerun the job by hand.
+# The ci conclusion is `failure` either way, so `release` and `npm` refused to
+# release (scripts/require-green-ci.sh doing its job) and a human had to rerun
+# the job by hand.
 #
-# This workflow does that rerun automatically, and NOTHING else:
+# This workflow does that rerun automatically, plus the one follow-up nothing
+# else can do: when ci finally goes green, a tag push is a one-shot event, so
+# the release/npm runs that stopped at the gate would stay failed for ever.
 #
-#   * only for `failure` runs that contain no job concluding `failure` -- one
-#     real failure means the code or the suite is at fault, and rerunning would
-#     only hide it;
-#   * only for the newest run of its ref (an older cancelled run was superseded
-#     by a newer push, and rerunning it would test a commit nobody awaits, while
-#     polluting the tag gate's view of "the run for this sha");
-#   * at most twice per run (run_attempt < 3), so a permanently unassignable
-#     runner cannot spin here;
-#   * and, when ci is finally green, it reruns the release/npm runs that the
-#     gate had failed for this same sha, because a tag push is a one-shot event
-#     -- nothing else would ever re-trigger them.
+# The decisions live in scripts/ci-repair.sh, which smoke/31 drives with a stub
+# `gh` -- every guard below has a case there (pull_request, superseded run,
+# real job failure, third attempt, missing run id).
 on:
   workflow_run:
     workflows: ["ci"]
@@ -43,6 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
       - name: Rerun cancelled jobs, or resume the release that waited for them
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,75 +47,4 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           EVENT: ${{ github.event.workflow_run.event }}
-        run: |
-          set -eu
-          api="repos/$GITHUB_REPOSITORY/actions"
-
-          # A run on a PR branch is not what a release waits for, and rerunning
-          # it would burn runner minutes for a superseded ref.
-          if [ "$EVENT" = "pull_request" ]; then
-            echo "pull_request run; nothing to repair"
-            exit 0
-          fi
-
-          # Only the newest ci run for this ref may act.  An older cancelled run
-          # was superseded, and rerunning it would resurrect a stale commit.
-          newest=$(gh api "$api/workflows/ci.yml/runs?branch=$HEAD_BRANCH&per_page=1" \
-            --jq '.workflow_runs[0].id' 2>/dev/null || true)
-          if [ -n "$newest" ] && [ "$newest" != "$RUN_ID" ]; then
-            echo "not the newest ci run for $HEAD_BRANCH (newest $newest, this $RUN_ID); nothing to do"
-            exit 0
-          fi
-
-          jobs=$(gh api "$api/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | "\(.name)\t\(.conclusion // "incomplete")"')
-
-          if [ "$RUN_CONCLUSION" = failure ]; then
-            # A job that really concluded failure is a result, not an accident.
-            if printf '%s\n' "$jobs" | grep -q "	failure$"; then
-              echo "::notice::run $RUN_ID has a job that really failed; not rerunning"
-              printf '%s\n' "$jobs"
-              exit 0
-            fi
-            if ! printf '%s\n' "$jobs" | grep -q "	cancelled$"; then
-              echo "::notice::run $RUN_ID failed without a failed or cancelled job; not rerunning"
-              printf '%s\n' "$jobs"
-              exit 0
-            fi
-            if [ "${RUN_ATTEMPT:-1}" -ge 3 ]; then
-              echo "::warning::run $RUN_ID was already rerun $((${RUN_ATTEMPT:-1} - 1)) time(s); giving up"
-              printf '%s\n' "$jobs"
-              exit 0
-            fi
-            echo "only cancelled jobs on attempt $RUN_ATTEMPT; rerunning them"
-            printf '%s\n' "$jobs"
-            gh api -X POST "$api/runs/$RUN_ID/rerun-failed-jobs"
-            exit 0
-          fi
-
-          if [ "$RUN_CONCLUSION" != success ]; then
-            echo "ci concluded $RUN_CONCLUSION; nothing to repair"
-            exit 0
-          fi
-
-          # ci is green for this sha.  A tag push is a one-shot event, so any
-          # release/npm run that failed at the gate stays failed until something
-          # reruns it -- and by then the gate's own reason is gone.
-          echo "ci is green for $HEAD_SHA; checking the tag workflows"
-          for wf in release npm; do
-            run=$(gh api "$api/workflows/$wf.yml/runs?head_sha=$HEAD_SHA&per_page=10" \
-              --jq '[.workflow_runs[] | select(.conclusion == "failure")][0] | "\(.id) \(.run_attempt)"' \
-              2>/dev/null || true)
-            [ -n "$run" ] || continue
-            set -- $run
-            run_id=$1
-            attempt=${2:-1}
-            # A tag push that never happened (no run at all) lands here as an
-            # empty string, which the test above skips: absence is not failure.
-            if [ "$attempt" -ge 3 ]; then
-              echo "::warning::$wf run $run_id for $HEAD_SHA already rerun $(($attempt - 1)) time(s); leaving it"
-              continue
-            fi
-            echo "rerunning $wf run $run_id for $HEAD_SHA (attempt $attempt)"
-            gh api -X POST "$api/runs/$run_id/rerun"
-          done
+        run: sh scripts/ci-repair.sh

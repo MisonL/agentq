@@ -298,6 +298,108 @@ if [ "$cal" != ok ]; then
     failures=$((failures + 1))
 fi
 
+# contains_line <haystack> <needle> -- `case`, not `printf | grep -q`: under
+# pipefail a quiet grep that finds its match exits early, the writer takes
+# SIGPIPE, and the PIPELINE reports 143 -- a found match read as absent.
+contains_line() {
+    case "$1" in
+    *"$2"*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# --- the ci repair: every guard, against a stubbed API -----------------------
+#
+# scripts/ci-repair.sh decides whether a ci failure was an accident worth
+# rerunning, and whether a release that stopped at the gate should be resumed.
+# Both are mutations of the Actions API, so the guards are the interesting part
+# and every one of them has a case here.  The `success with nothing to resume`
+# case exists because the first version of this script shipped a real defect:
+# its `--jq` selection printed the STRING "null" for an empty array, that string
+# reached the API as /runs/null/rerun, and the workflow died with HTTP 404 --
+# a "nothing to do" path that looked like an error (measured 2026-12-14, run
+# 49321000743, the 0.1.92 tag push).
+repair_root=$(mktemp -d "${TMPDIR:-/tmp}/agentq-ci-repair.XXXXXX")
+repair_bin="$repair_root/bin"
+repair_data="$repair_root/data"
+mkdir -p "$repair_bin" "$repair_data"
+cat >"$repair_bin/gh" <<'REPAIREOF'
+#!/bin/sh
+# Stub: answers the four shapes ci-repair.sh asks for, from files the caller
+# writes.  POSTs are only recorded -- nothing is mutated, and a test asserts on
+# what was (or was not) posted.
+printf '%s\n' "$*" >>"$REPAIR_DATA/calls.log"
+case "$*" in
+    *"-X POST"*)
+        printf '%s\n' "$*" >>"$REPAIR_DATA/posts.log" ;;
+    *"workflows/ci.yml/runs?branch="*) cat "$REPAIR_DATA/ci-newest.txt" 2>/dev/null || true ;;
+    *"actions/runs/"*"/jobs?per_page=100"*)
+        rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
+        cat "$REPAIR_DATA/jobs-$rid.txt" 2>/dev/null || true ;;
+    *"workflows/release.yml/runs?head_sha="*) cat "$REPAIR_DATA/release-runs.txt" 2>/dev/null || true ;;
+    *"workflows/npm.yml/runs?head_sha="*) cat "$REPAIR_DATA/npm-runs.txt" 2>/dev/null || true ;;
+    *) echo "repair-stub: unhandled gh invocation: $*" >&2; exit 99 ;;
+esac
+REPAIREOF
+chmod +x "$repair_bin/gh"
+repair_sha=$(printf 'b%039d' 0)
+
+# repair_case <label> <expected-rc> <expected-fragment> <expect-post|no-post> <env pairs...>
+#   files are pre-seeded between the call and the arguments by repair_seed
+repair_case() {
+    local label=$1 expected=$2 fragment=$3 post=$4
+    shift 4
+    local out='' rc=0
+    out=$(env REPAIR_DATA="$repair_data" PATH="$repair_bin:$PATH" GITHUB_REPOSITORY=owner/name "$@" \
+        sh "$root/scripts/ci-repair.sh" 2>&1) || rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+        fail "ci repair [${label}]: exit ${rc}, expected ${expected}: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+    elif ! contains_line "$out" "$fragment"; then
+        fail "ci repair [${label}]: output does not contain '${fragment}': $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+    elif [ "$post" = expect-post ] && [ ! -s "$repair_data/posts.log" ]; then
+        fail "ci repair [${label}]: nothing was posted, but the case requires one"
+    elif [ "$post" = no-post ] && [ -s "$repair_data/posts.log" ]; then
+        fail "ci repair [${label}]: posted to the API when it should not have: $(head -1 "$repair_data/posts.log")"
+    fi
+    rm -f "$repair_data"/*.txt "$repair_data/calls.log" "$repair_data/posts.log"
+}
+repair_env() { printf '%s %s %s %s %s %s' \
+    RUN_ID=100 RUN_CONCLUSION="$1" HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=push RUN_ATTEMPT="${2:-1}"; }
+
+# A pull_request run is not what a release waits for.
+repair_case pr-ignored 0 'pull_request run; nothing to repair' no-post \
+    RUN_ID=100 RUN_CONCLUSION=failure RUN_ATTEMPT=1 HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=pull_request
+# An older cancelled run was superseded; rerunning it would resurrect a stale commit.
+printf '222\n' >"$repair_data/ci-newest.txt"
+repair_case superseded 0 'not the newest ci run' no-post $(repair_env failure 1)
+rm -f "$repair_data/ci-newest.txt"
+# A job that really failed is a result, not an accident.
+printf 'linux\tfailure\nwindows\tsuccess\n' >"$repair_data/jobs-100.txt"
+repair_case real-failure 0 'a job that really failed; not rerunning' no-post $(repair_env failure 1)
+# Only cancelled jobs -> rerun them.
+printf 'macos\tcancelled\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
+repair_case only-cancelled 0 'rerunning them' expect-post $(repair_env failure 1)
+# ... but not a third time.  The job list has to be seeded again: the case is
+# about the attempt bound, and an empty job list would (correctly) be classified
+# as "unexplained" first, which is a different branch.
+printf 'macos\tcancelled\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
+repair_case third-attempt 0 'already rerun 2 time(s); giving up' no-post $(repair_env failure 3)
+# A failure with no failed and no cancelled job is not the flake either.
+printf 'macos\tincomplete\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
+repair_case unexplained 0 'failed without a failed or cancelled job' no-post $(repair_env failure 1)
+# ci green, a release run stopped at the gate -> resume it.
+printf '555 1\n' >"$repair_data/release-runs.txt"
+repair_case resume-release 0 'rerunning release run 555' expect-post $(repair_env success 1)
+# ci green, nothing to resume -> no API mutation, and no `null` run id.
+repair_case nothing-to-resume 0 'no failed npm run' no-post $(repair_env success 1)
+# A stale/absent id must never be posted, even if the jq shape degenerates.
+printf 'null\n' >"$repair_data/release-runs.txt"
+repair_case null-run-id 0 'ignoring an unusable run id' no-post $(repair_env success 1)
+# Inputs that cannot be acted on are refused before any query.
+repair_case bad-run-id 2 'non-numeric run id' no-post \
+    RUN_ID=abc RUN_CONCLUSION=failure HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=push
+rm -rf "$repair_root"
+
 # --- the ci gate: every branch, against a stubbed API ------------------------
 #
 # scripts/require-green-ci.sh is what release.yml and npm.yml run before they do

@@ -1,0 +1,128 @@
+#!/bin/sh
+# Repair the one ci outcome that is not a test result, and resume the release
+# that was waiting for it.
+#
+# Driven by .github/workflows/ci-rerun-cancelled.yml, which passes the finished
+# ci run as environment variables.  The logic lives here rather than inline in
+# the workflow for the same reason scripts/require-green-ci.sh does: it can then
+# be driven with a stub `gh` and every branch can be asserted without the API.
+#
+# What it does, and only this:
+#
+#   failure, no job concluded `failure`, at least one job `cancelled`
+#     -> POST rerun-failed-jobs, unless this is already the third attempt.
+#        Measured 2026-12-14: the macos job of a tag push had steps=0 and no
+#        runner name -- a runner-level cancellation, not a test result.
+#   failure, a job concluded `failure`
+#     -> nothing.  That is a real result and rerunning would hide it.
+#   success
+#     -> any `release`/`npm` run for the same sha that concluded `failure` is
+#        rerun, because a tag push is a one-shot event: once those two have
+#        stopped at the ci gate, nothing would ever trigger them again.
+#
+# Guards, each of which has a case in smoke/31:
+#   * pull_request runs are ignored (a release never waits for them);
+#   * only the newest ci run for its ref may act -- an older cancelled run was
+#     superseded, and rerunning it would resurrect a stale commit;
+#   * at most two reruns per run (run_attempt < 3), so a permanently
+#     unassignable runner cannot spin;
+#   * a missing/stale run id is never sent to the API.  This one was measured:
+#     the first version of this script extracted the id with
+#     `[.workflow_runs[] | select(...)][0] | "\(.id)"`, which yields the STRING
+#     "null" when the array is empty, and `gh api -X POST .../runs/null/rerun`
+#     failed the workflow with HTTP 404 (2026-12-14, run 49321000743).  A
+#     "nothing to resume" path must not look like an error.
+set -eu
+
+RUN_ID=${RUN_ID:?}
+RUN_ATTEMPT=${RUN_ATTEMPT:-1}
+RUN_CONCLUSION=${RUN_CONCLUSION:?}
+HEAD_SHA=${HEAD_SHA:?}
+HEAD_BRANCH=${HEAD_BRANCH:-}
+EVENT=${EVENT:-}
+repo=${GITHUB_REPOSITORY:?}
+api="repos/$repo/actions"
+
+say() { printf '%s\n' "$*"; }
+note() { printf '::notice::%s\n' "$*"; }
+warn() { printf '::warning::%s\n' "$*"; }
+
+case "$RUN_ID" in
+    ''|*[!0-9]*) echo "refusing to act on a non-numeric run id: $RUN_ID" >&2; exit 2 ;;
+esac
+case "$RUN_ATTEMPT" in
+    ''|*[!0-9]*) echo "refusing to act on a non-numeric attempt: $RUN_ATTEMPT" >&2; exit 2 ;;
+esac
+
+if [ "$EVENT" = pull_request ]; then
+    say "pull_request run; nothing to repair"
+    exit 0
+fi
+
+newest=$(gh api "$api/workflows/ci.yml/runs?branch=$HEAD_BRANCH&per_page=1" \
+    --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
+case "$newest" in
+    ''|*[!0-9]*) newest='' ;;
+esac
+if [ -n "$newest" ] && [ "$newest" != "$RUN_ID" ]; then
+    say "not the newest ci run for $HEAD_BRANCH (newest $newest, this $RUN_ID); nothing to do"
+    exit 0
+fi
+
+jobs=$(gh api "$api/runs/$RUN_ID/jobs?per_page=100" \
+    --jq '.jobs[] | "\(.name)\t\(.conclusion // "incomplete")"')
+
+if [ "$RUN_CONCLUSION" = failure ]; then
+    if printf '%s\n' "$jobs" | grep -q "	failure$"; then
+        note "run $RUN_ID has a job that really failed; not rerunning"
+        printf '%s\n' "$jobs"
+        exit 0
+    fi
+    if ! printf '%s\n' "$jobs" | grep -q "	cancelled$"; then
+        note "run $RUN_ID failed without a failed or cancelled job; not rerunning"
+        printf '%s\n' "$jobs"
+        exit 0
+    fi
+    if [ "$RUN_ATTEMPT" -ge 3 ]; then
+        warn "run $RUN_ID was already rerun $((RUN_ATTEMPT - 1)) time(s); giving up"
+        printf '%s\n' "$jobs"
+        exit 0
+    fi
+    say "only cancelled jobs on attempt $RUN_ATTEMPT; rerunning them"
+    printf '%s\n' "$jobs"
+    gh api -X POST "$api/runs/$RUN_ID/rerun-failed-jobs"
+    exit 0
+fi
+
+if [ "$RUN_CONCLUSION" != success ]; then
+    say "ci concluded $RUN_CONCLUSION; nothing to repair"
+    exit 0
+fi
+
+say "ci is green for $HEAD_SHA; checking the tag workflows"
+for wf in release npm; do
+    # `// empty` matters: without it an empty selection prints `null`, which is
+    # a non-empty string and reaches the API as /runs/null/rerun.
+    candidate=$(gh api "$api/workflows/$wf.yml/runs?head_sha=$HEAD_SHA&per_page=10" \
+        --jq '[.workflow_runs[] | select(.conclusion == "failure")]
+              | if length == 0 then empty else "\(.[0].id) \(.[0].run_attempt)" end' \
+        2>/dev/null || true)
+    if [ -z "$candidate" ]; then
+        say "no failed $wf run for $HEAD_SHA; nothing to resume"
+        continue
+    fi
+    run_id=${candidate%% *}
+    attempt=${candidate##* }
+    case "$run_id" in
+        ''|*[!0-9]*) warn "ignoring an unusable run id for $wf: [$candidate]"; continue ;;
+    esac
+    case "$attempt" in
+        ''|*[!0-9]*) attempt=1 ;;
+    esac
+    if [ "$attempt" -ge 3 ]; then
+        warn "$wf run $run_id for $HEAD_SHA was already rerun $((attempt - 1)) time(s); leaving it"
+        continue
+    fi
+    say "rerunning $wf run $run_id for $HEAD_SHA (attempt $attempt)"
+    gh api -X POST "$api/runs/$run_id/rerun"
+done
