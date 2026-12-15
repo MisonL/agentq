@@ -332,11 +332,15 @@ printf '%s\n' "$*" >>"$REPAIR_DATA/calls.log"
 case "$*" in
     *"-X POST"*)
         printf '%s\n' "$*" >>"$REPAIR_DATA/posts.log" ;;
-    *"workflows/ci.yml/runs?branch="*) cat "$REPAIR_DATA/ci-newest.txt" 2>/dev/null || true ;;
+    *"workflows/ci.yml/runs?branch="*)
+        if [ -f "$REPAIR_DATA/fail-newest" ]; then echo 'gh: HTTP 503' >&2; exit 1; fi
+        cat "$REPAIR_DATA/ci-newest.txt" 2>/dev/null || true ;;
     *"actions/runs/"*"/jobs?per_page=100"*)
         rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
         cat "$REPAIR_DATA/jobs-$rid.txt" 2>/dev/null || true ;;
-    *"workflows/release.yml/runs?head_sha="*) cat "$REPAIR_DATA/release-runs.txt" 2>/dev/null || true ;;
+    *"workflows/release.yml/runs?head_sha="*)
+        if [ -f "$REPAIR_DATA/fail-release" ]; then echo 'gh: HTTP 502' >&2; exit 1; fi
+        cat "$REPAIR_DATA/release-runs.txt" 2>/dev/null || true ;;
     *"workflows/npm.yml/runs?head_sha="*) cat "$REPAIR_DATA/npm-runs.txt" 2>/dev/null || true ;;
     *) echo "repair-stub: unhandled gh invocation: $*" >&2; exit 99 ;;
 esac
@@ -363,38 +367,73 @@ repair_case() {
     fi
     rm -f "$repair_data"/*.txt "$repair_data/calls.log" "$repair_data/posts.log"
 }
-repair_env() { printf '%s %s %s %s %s %s' \
-    RUN_ID=100 RUN_CONCLUSION="$1" HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=push RUN_ATTEMPT="${2:-1}"; }
+# Sets the four variables every repair case needs and EXPORTS them, so the case
+# call sites stay readable and there is no unquoted word-splitting trick to
+# explain (the earlier shape passed `$(repair_env ...)` into `env`, which is a
+# deliberate split shellcheck cannot know about -- SC2046 on eight lines).
+# No cleanup afterwards: every case that passes its variables explicitly spells
+# out all of the ones the script reads, so a leftover export can only be inert.
+repair_env() {
+    RUN_ID=100
+    RUN_CONCLUSION=$1
+    RUN_ATTEMPT=${2:-1}
+    HEAD_SHA=$repair_sha
+    HEAD_BRANCH=main
+    EVENT=push
+    export RUN_ID RUN_CONCLUSION RUN_ATTEMPT HEAD_SHA HEAD_BRANCH EVENT
+}
 
 # A pull_request run is not what a release waits for.
 repair_case pr-ignored 0 'pull_request run; nothing to repair' no-post \
     RUN_ID=100 RUN_CONCLUSION=failure RUN_ATTEMPT=1 HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=pull_request
 # An older cancelled run was superseded; rerunning it would resurrect a stale commit.
 printf '222\n' >"$repair_data/ci-newest.txt"
-repair_case superseded 0 'not the newest ci run' no-post $(repair_env failure 1)
+repair_env failure 1
+repair_case superseded 0 'not the newest ci run' no-post
 rm -f "$repair_data/ci-newest.txt"
 # A job that really failed is a result, not an accident.
 printf 'linux\tfailure\nwindows\tsuccess\n' >"$repair_data/jobs-100.txt"
-repair_case real-failure 0 'a job that really failed; not rerunning' no-post $(repair_env failure 1)
+repair_env failure 1
+repair_case real-failure 0 'a job that really failed; not rerunning' no-post
 # Only cancelled jobs -> rerun them.
 printf 'macos\tcancelled\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
-repair_case only-cancelled 0 'rerunning them' expect-post $(repair_env failure 1)
+repair_env failure 1
+repair_case only-cancelled 0 'rerunning them' expect-post
 # ... but not a third time.  The job list has to be seeded again: the case is
 # about the attempt bound, and an empty job list would (correctly) be classified
 # as "unexplained" first, which is a different branch.
 printf 'macos\tcancelled\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
-repair_case third-attempt 0 'already rerun 2 time(s); giving up' no-post $(repair_env failure 3)
+repair_env failure 3
+repair_case third-attempt 0 'already rerun 2 time(s); giving up' no-post
 # A failure with no failed and no cancelled job is not the flake either.
 printf 'macos\tincomplete\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
-repair_case unexplained 0 'failed without a failed or cancelled job' no-post $(repair_env failure 1)
+repair_env failure 1
+repair_case unexplained 0 'failed without a failed or cancelled job' no-post
 # ci green, a release run stopped at the gate -> resume it.
 printf '555 1\n' >"$repair_data/release-runs.txt"
-repair_case resume-release 0 'rerunning release run 555' expect-post $(repair_env success 1)
+repair_env success 1
+repair_case resume-release 0 'rerunning release run 555' expect-post
 # ci green, nothing to resume -> no API mutation, and no `null` run id.
-repair_case nothing-to-resume 0 'no failed npm run' no-post $(repair_env success 1)
+repair_env success 1
+repair_case nothing-to-resume 0 'no failed npm run' no-post
 # A stale/absent id must never be posted, even if the jq shape degenerates.
 printf 'null\n' >"$repair_data/release-runs.txt"
-repair_case null-run-id 0 'ignoring an unusable run id' no-post $(repair_env success 1)
+repair_env success 1
+repair_case null-run-id 0 'ignoring an unusable run id' no-post
+# An API that does not answer must not be read as "nothing to do".  Both spots
+# in ci-repair.sh swallowed their status until 2026-12-15: an unanswered
+# "which run is newest" made the script act as if this run were the newest (the
+# precise thing that guard exists to prevent), and an unanswered release query
+# printed "no failed release run", leaving a stranded release with no trace.
+: >"$repair_data/fail-newest"
+repair_env failure 1
+repair_case api-newest-unknown 0 'not repairing this round' no-post
+rm -f "$repair_data/fail-newest"
+printf 'macos\tcancelled\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
+: >"$repair_data/fail-release"
+repair_env success 1
+repair_case api-release-unknown 0 'skipping it' no-post
+rm -f "$repair_data/fail-release"
 # Inputs that cannot be acted on are refused before any query.
 repair_case bad-run-id 2 'non-numeric run id' no-post \
     RUN_ID=abc RUN_CONCLUSION=failure HEAD_SHA="$repair_sha" HEAD_BRANCH=main EVENT=push
@@ -421,9 +460,20 @@ cat >"$gate_bin/gh" <<'GATEEOF'
 # Answers the two shapes the gate asks for, from files provided by the caller.
 printf '%s\n' "$*" >>"$GATE_DATA/calls.log"
 case "$*" in
-    *"actions/workflows/ci.yml/runs?head_sha="*) cat "$GATE_DATA/runs.txt" 2>/dev/null || true ;;
+    # Failure injection: the API answering "nothing" and the API not answering
+    # are different inputs, and the gate must not treat them alike.
+    *"actions/workflows/ci.yml/runs?head_sha="*)
+        if [ -f "$GATE_DATA/fail-runs" ]; then
+            echo 'gh: HTTP 502 (Bad Gateway)' >&2
+            exit 1
+        fi
+        cat "$GATE_DATA/runs.txt" 2>/dev/null || true ;;
     *"actions/runs/"*"/jobs?per_page=100"*)
         rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
+        if [ -f "$GATE_DATA/fail-jobs" ]; then
+            echo 'gh: API rate limit exceeded' >&2
+            exit 1
+        fi
         cat "$GATE_DATA/jobs-$rid.txt" 2>/dev/null || true ;;
     *) echo "gate-stub: unhandled gh invocation: $*" >&2; exit 99 ;;
 esac
@@ -459,6 +509,22 @@ gate_case() {
 }
 
 gate_case green 0 'ci is green for' '11\tcompleted\tsuccess\n'
+# An API that does not answer is NOT an API that says "there is no run".  Until
+# 2026-12-15 the gate folded the two together: a 502 on the run query produced
+# zero rows, and the very next poll -- after a 3-second grace -- asserted "this
+# commit never went through the suite", which is both false and accusing, and
+# gave up instantly instead of using the 90 minutes it was granted.  Now it
+# keeps asking and, at the deadline, names the API error instead.
+: >"$gate_data/fail-runs"
+gate_case api-norun-fails 1 'could not ask the API' '11\tcompleted\tsuccess\n'
+rm -f "$gate_data/fail-runs"
+# Same class on the job list: a run that concluded failure whose jobs cannot be
+# read is neither green nor a known failure.  Calling it a real failure blames
+# the code for an API error; calling it cancelled waits for a rerun that nothing
+# will trigger.  It waits, then names the error.
+: >"$gate_data/fail-jobs"
+gate_case api-jobs-fails 1 'unreadable job lists' '11\tcompleted\tfailure\n'
+rm -f "$gate_data/fail-jobs"
 gate_case never-ran 1 'never went through the suite' ''
 gate_case still-running 1 'no successful ci run for' '11\tin_progress\t\n'
 gate_case real-failure 1 'really FAILED' '11\tcompleted\tfailure\n' 11 'linux\tfailure\nwindows\tsuccess\n'

@@ -58,21 +58,54 @@ poll_seconds=${REQUIRE_CI_POLL_SECONDS:-30}
 deadline=$(( $(date +%s) + wait_seconds ))
 grace_end=$(( $(date +%s) + grace_seconds ))
 waited_for_cancelled=''
+waited_for_unreadable=''
 
-# Job conclusions for one run, one per line.  Read on demand rather than with
-# the run list: the list carries only the aggregate conclusion, and `failure`
-# there is exactly what a cancelled job also produces.
+# Job conclusions for one run, one per line, or the API's own error text with a
+# non-zero status.  Read on demand rather than from the run list: the list
+# carries only the aggregate conclusion, and `failure` there is exactly what a
+# cancelled job also produces.
+#
+# The status is RETURNED, not folded with `|| true`.  Until 2026-12-15 both this
+# and the run query below swallowed their exit codes, which made "the API did
+# not answer" indistinguishable from "the API says there is nothing":
+#   * a transient 5xx/rate-limit on the run query produced zero rows, and after
+#     the 3-second grace the script asserted "this commit never went through the
+#     suite" -- a strong, false, accusing claim, delivered INSTANTLY instead of
+#     waiting the 90 minutes it was given;
+#   * a failed jobs query on a run that concluded `failure` was classified as
+#     an "unexplained failure", so the human was told there was an unmodelled
+#     result when the truth was an API error.
+# Both are the same defect this project keeps finding: an error folded into a
+# value that means something else.
 job_conclusions() {
     gh api "repos/$repo/actions/runs/$1/jobs?per_page=100" \
-        --jq '.jobs[] | "\(.name)\t\(.conclusion // "incomplete")"' 2>/dev/null || true
+        --jq '.jobs[] | "\(.name)\t\(.conclusion // "incomplete")"' 2>&1
 }
 
+# One line of an API error, for a message a human has to read.
+api_error() { printf '%s' "$1" | head -1 | cut -c1-200; }
+
 while : ; do
-    runs=$(gh api \
+    runs_raw=''
+    runs_status=0
+    runs_raw=$(gh api \
         "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" \
-        --jq '.workflow_runs[] | "\(.id)\t\(.status)\t\(.conclusion // "")"' 2>/dev/null || true)
+        --jq '.workflow_runs[] | "\(.id)\t\(.status)\t\(.conclusion // "")"' 2>&1) || runs_status=$?
+    if [ "$runs_status" -ne 0 ]; then
+        # No answer is not "no run".  Keep polling: the wait is bounded, and
+        # asserting that the commit was never tested needs a SUCCESSFUL query
+        # that returned nothing.
+        runs=''
+        runs_known=0
+        last_api_error=$(api_error "$runs_raw")
+    else
+        runs=$runs_raw
+        runs_known=1
+        last_api_error=''
+    fi
 
     decision=''
+    unreadable_jobs=''
     # Any completed successful run settles it, whatever else is in the list.
     if printf '%s\n' "$runs" | grep -q "	completed	success$"; then
         decision=green
@@ -85,7 +118,19 @@ while : ; do
                 failure|timed_out|action_required) ;;
                 *) continue ;;
             esac
-            jobs=$(job_conclusions "$run_id")
+            jobs_raw=''
+            jobs_status=0
+            jobs_raw=$(job_conclusions "$run_id") || jobs_status=$?
+            if [ "$jobs_status" -ne 0 ]; then
+                # The run concluded failure but its job list could not be read.
+                # Neither green nor a known failure: say so, and keep waiting.
+                # Treating it as a real failure would blame the code for an API
+                # error; treating it as cancelled would wait on a rerun that
+                # nothing will trigger.
+                unreadable_jobs="${unreadable_jobs}run $run_id: $(api_error "$jobs_raw"); "
+                continue
+            fi
+            jobs=$jobs_raw
             if printf '%s\n' "$jobs" | grep -q "	failure$"; then
                 real_failure="${real_failure}run $run_id: ${jobs}; "
             elif printf '%s\n' "$jobs" | grep -q "	cancelled$"; then
@@ -107,6 +152,12 @@ EOF
             decision=real-failure
         elif [ -n "$only_cancelled" ]; then
             decision=only-cancelled
+        elif [ -n "$unreadable_jobs" ]; then
+            if [ -z "$waited_for_unreadable" ]; then
+                echo "a ci run for $sha concluded failure but its job list could not be read; waiting:"
+                echo "  $unreadable_jobs"
+                waited_for_unreadable=1
+            fi
         fi
     fi
 
@@ -131,11 +182,16 @@ EOF
 
     now=$(date +%s)
     if [ "$now" -ge "$deadline" ]; then
-        echo "::error::no successful ci run for $sha within ${wait_seconds}s" >&2
-        printf '%s\n' "$runs" >&2
+        if [ "$runs_known" -eq 0 ]; then
+            echo "::error::could not ask the API for $sha's ci runs within ${wait_seconds}s; last error: $last_api_error" >&2
+        else
+            echo "::error::no successful ci run for $sha within ${wait_seconds}s" >&2
+            printf '%s\n' "$runs" >&2
+        fi
+        [ -z "$unreadable_jobs" ] || printf 'unreadable job lists: %s\n' "$unreadable_jobs" >&2
         exit 1
     fi
-    if [ "$now" -ge "$grace_end" ] && [ -z "$runs" ]; then
+    if [ "$now" -ge "$grace_end" ] && [ "$runs_known" -eq 1 ] && [ -z "$runs" ]; then
         echo "::error::no ci run exists for $sha; this commit never went through the suite" >&2
         exit 1
     fi

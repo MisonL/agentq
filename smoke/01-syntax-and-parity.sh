@@ -2656,6 +2656,46 @@ if release_gate_reads "$release_gate_repair_fixture" 'scripts/ci-repair.sh' 'run
     release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
 fi
 rm -f "$release_gate_repair_fixture"
+# The repair workflow is a MUTATION with a trigger: it reruns release/npm.  If
+# its `workflows:` filter ever named one of those, the loop is unbounded --
+# rerun release -> release completes -> repair triggers -> rerun release ...
+# and with a token set each turn publishes.  So the filter must name exactly
+# `ci`, and this is asserted rather than hoped for (2026-12-15).
+repair_triggers() { # $1=file -> prints the workflow_run `workflows:` names, one per line
+    awk '
+        /^  workflow_run:/ { inblock = 1; next }
+        inblock && /^  [a-z_]+:/ { exit }
+        inblock && /^    workflows:/ {
+            line = $0
+            sub(/^[^\[]*\[/, "", line)
+            sub(/\].*$/, "", line)
+            gsub(/[" ]/, "", line)
+            n = split(line, parts, ",")
+            for (i = 1; i <= n; i += 1) print parts[i]
+            exit
+        }
+    ' "$1"
+}
+release_gate_repair_trigger=$(repair_triggers "$root/.github/workflows/ci-rerun-cancelled.yml" | tr '\n' ' ')
+if [ "$release_gate_repair_trigger" != "ci " ]; then
+    printf 'release-gate FAILED (ci-rerun-cancelled.yml triggers on [%s], not exactly [ci]; a filter that names release or npm makes an unbounded rerun loop)\n' \
+        "${release_gate_repair_trigger:-<none>}" >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+# Two-way calibration: the right shape passes, and a filter that names one of
+# the workflows it can rerun is caught.
+release_gate_repair_fixture2=$(mktemp "${TMPDIR:-/tmp}/agentq-repair-t.XXXXXX")
+printf '%s\n' 'on:' '  workflow_run:' '    workflows: ["ci"]' '    types: [completed]' 'jobs:' >"$release_gate_repair_fixture2"
+if [ "$(repair_triggers "$release_gate_repair_fixture2" | tr '\n' ' ')" != "ci " ]; then
+    printf '%s\n' 'release-gate FAILED (its trigger matcher rejects the correct [ci] filter)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+printf '%s\n' 'on:' '  workflow_run:' '    workflows: ["ci", "release"]' '    types: [completed]' 'jobs:' >"$release_gate_repair_fixture2"
+if [ "$(repair_triggers "$release_gate_repair_fixture2" | tr '\n' ' ')" = "ci " ]; then
+    printf '%s\n' 'release-gate FAILED (its trigger matcher accepts a filter that can loop)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+rm -f "$release_gate_repair_fixture2"
 release_gate_gaps=$((release_gate_gaps + release_gate_ci_gaps))
 [ "$release_gate_ci_gaps" -ne 0 ] || release_gate_ci_green=asserted
 

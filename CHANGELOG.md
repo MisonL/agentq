@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.94](https://github.com/MisonL/agentq/releases/tag/v0.1.94)**（2026-12-15）— 门禁与修复脚本不再把「API 没回答」当成「API 说没有」；修复工作流只允许由 `ci` 触发，堵住自动重跑的死循环。
 - **[v0.1.93](https://github.com/MisonL/agentq/releases/tag/v0.1.93)**（2026-12-14）— 修掉 0.1.92 自己引入的缺陷：`ci-rerun-cancelled` 在「没有可续跑的运行」时把 `null` 当成 id 发给 API，整条工作流 404 变红；决策逻辑搬进可被测试驱动的 `scripts/ci-repair.sh`。
 - **[v0.1.92](https://github.com/MisonL/agentq/releases/tag/v0.1.92)**（2026-12-14）— 发布门禁搬进一个脚本并分清了「真的失败」与「runner 取消」；新增自动重跑，取消的执行会自愈，CI 变绿后自动续跑那两条发布工作流。
 - **[v0.1.91](https://github.com/MisonL/agentq/releases/tag/v0.1.91)**（2026-12-14）— 被 stash 的任务此前永远取消不掉（退 4、`cancellation_pending`，而 4 的意思是「别再重试」）；`--tail` 幅值只在服务端的取捨写进契约，避免有人「顺手补齐」一边。
@@ -121,6 +122,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-15  上一轮两份 CI 脚本里，「API 调用失败」和「API 成功返回空集」被 `2>/dev/null || true` 折成同一种结果。门禁侧后果最重：查询ci运行遇到一次 502，立刻被判成「这个提交从未跑过套件」——**假的、而且是指控性的**，同时把本来给的 90 分钟等待直接跳过；作业列表读不出来则被叫「unexplained failure」，把 API 故障说成代码结果。修复脚本侧同理：「还是不是最新运行」查不到就当作是（恰好绕过那条防旧运行复活的护栏），「有没有失败的 release 要续跑」查不到就打印「没有」。现在两处都保留退出码：查不到继续轮询，到时限点名 API 错误；修复脚本遇到未知就本轮不动（下一次 ci 完成会再触发它）。另给 `ci-rerun-cancelled.yml` 加了触发守卫：它的 `workflows:` 必须**恰好**是 `ci`——若哪天把 `release`/`npm` 填进去，就会「重跑 release → release 完成 → 再重跑」无限循环，有 token 时每圈都可能发布一次。
+  |  `./smoke/31` 新增四条 API 故障注入（门禁的 runs/jobs、修复脚本的 newest/release）+ 红证：把任一处状态重新折掉，对应用例变红；`smoke/01` 的触发规则双向校准，`workflows: ["ci","release"]` → `release-gate FAILED (... a filter that names release or npm makes an unbounded rerun loop)`；`shellcheck -S warning` 对三个脚本零告警
 2026-12-14  0.1.92 自己上线时留了个真缺陷：`ci-rerun-cancelled` 里用 `[.workflow_runs[] | select(… )][0] | "\(.id)"` 取运行 id，空数组时 jq 输出的是**字符串 `null`**，于是「没有可续跑的运行」这条正常路径把 `/runs/null/rerun` 发给 API，工作流以 404 变红（实测 0.1.92 那次 tag 推送，run 49321000743）。修法两层：jq 选择改成 `if length == 0 then empty else … end`，并对取回的 id 做数字校验（不可用就 warn 并跳过）。同时把这段决策从 workflow 内联搬进 `scripts/ci-repair.sh`——内联在 YAML 里的逻辑没法被测试驱动，而这次的缺陷正是「一条应当无事发生的路径报了错」。
   |  `./smoke/31` 用假 `gh` 驱动**真实脚本**十条：`pull_request` 忽略、被新推送取代的旧运行不重跑、有作业真失败不重跑、只有取消则 POST `rerun-failed-jobs`、第三次放弃、作业结论读不出不重跑、ci 绿则续跑失败的 `release`、无可续跑时不发任何 POST、id 为 `null` 时只 warn（红证：删掉数字校验 → `null-run-id` 变红）、非数字 run id 退 2；`smoke/01` 新增接线规则（workflow 必须调用脚本，注释提及不算）
 2026-12-14  发布门禁从两份 workflow 的内联脚本搬进 `scripts/require-green-ci.sh`，并**区分三种结局**：成功继续；有作业真的 `failure`（重跑只会掩盖结果）立即失败；只有作业被 `cancelled`（0.1.91 那次 macOS 作业 `steps=0`、无 runner 名）则继续等到上限——这正是 0.1.90 的内联版本做不到的，它把取消一律叫「did not succeed」，读起来像代码坏了。新增 `.github/workflows/ci-rerun-cancelled.yml`：仅当整次运行里没有任何作业 `failure`、且该 SHA 是它分支上最新的 ci 运行时自动重跑被取消的作业（最多两次）；ci 变绿后，把因门禁失败而停在半路的 `release`/`npm` 运行自动续跑（打 tag 是一次性事件，没有别的东西会重新触发它们）。

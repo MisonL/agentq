@@ -59,8 +59,19 @@ if [ "$EVENT" = pull_request ]; then
     exit 0
 fi
 
-newest=$(gh api "$api/workflows/ci.yml/runs?branch=$HEAD_BRANCH&per_page=1" \
-    --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
+newest_raw=''
+newest_status=0
+newest_raw=$(gh api "$api/workflows/ci.yml/runs?branch=$HEAD_BRANCH&per_page=1" \
+    --jq '.workflow_runs[0].id // empty' 2>&1) || newest_status=$?
+if [ "$newest_status" -ne 0 ]; then
+    # The API did not answer, so "is this the newest run?" is UNKNOWN.  Acting
+    # on an unknown is how a stale run gets rerun -- the exact thing the guard
+    # exists to prevent -- so do nothing this round.  A later ci completion
+    # re-runs this workflow, which is the natural retry.
+    warn "could not ask which ci run is newest for $HEAD_BRANCH ($(printf '%s' "$newest_raw" | head -1 | cut -c1-160)); not repairing this round"
+    exit 0
+fi
+newest=$newest_raw
 case "$newest" in
     ''|*[!0-9]*) newest='' ;;
 esac
@@ -103,10 +114,19 @@ say "ci is green for $HEAD_SHA; checking the tag workflows"
 for wf in release npm; do
     # `// empty` matters: without it an empty selection prints `null`, which is
     # a non-empty string and reaches the API as /runs/null/rerun.
+    candidate=''
+    candidate_status=0
     candidate=$(gh api "$api/workflows/$wf.yml/runs?head_sha=$HEAD_SHA&per_page=10" \
         --jq '[.workflow_runs[] | select(.conclusion == "failure")]
               | if length == 0 then empty else "\(.[0].id) \(.[0].run_attempt)" end' \
-        2>/dev/null || true)
+        2>&1) || candidate_status=$?
+    if [ "$candidate_status" -ne 0 ]; then
+        # "The API did not answer" is not "there is nothing to resume": the
+        # second reading would leave a release stranded at the gate with no
+        # trace of why.  Name it and skip only this workflow.
+        warn "could not ask for $wf runs of $HEAD_SHA ($(printf '%s' "$candidate" | head -1 | cut -c1-160)); skipping it"
+        continue
+    fi
     if [ -z "$candidate" ]; then
         say "no failed $wf run for $HEAD_SHA; nothing to resume"
         continue
