@@ -4,6 +4,7 @@
 版本（tag）是**部署单元的版本**，与 Pueue 版本无关（见 README）。
 
 ## 版本索引（Releases）
+- **[v0.1.95](https://github.com/MisonL/agentq/releases/tag/v0.1.95)**（2026-12-15）— 自动续跑只处理「确实停在 ci 门禁」的那条；因自身原因失败的 release/npm 不再被重跑掩盖。
 - **[v0.1.94](https://github.com/MisonL/agentq/releases/tag/v0.1.94)**（2026-12-15）— 门禁与修复脚本不再把「API 没回答」当成「API 说没有」；修复工作流只允许由 `ci` 触发，堵住自动重跑的死循环。
 - **[v0.1.93](https://github.com/MisonL/agentq/releases/tag/v0.1.93)**（2026-12-14）— 修掉 0.1.92 自己引入的缺陷：`ci-rerun-cancelled` 在「没有可续跑的运行」时把 `null` 当成 id 发给 API，整条工作流 404 变红；决策逻辑搬进可被测试驱动的 `scripts/ci-repair.sh`。
 - **[v0.1.92](https://github.com/MisonL/agentq/releases/tag/v0.1.92)**（2026-12-14）— 发布门禁搬进一个脚本并分清了「真的失败」与「runner 取消」；新增自动重跑，取消的执行会自愈，CI 变绿后自动续跑那两条发布工作流。
@@ -122,6 +123,8 @@ YYYY-MM-DD  改了什么  |  ./run-tests.sh → exit 0
 ### 变更日志（2026-09-29 纳入 git 起 · 降序）
 
 
+2026-12-15  上一版把「ci 变绿后自动续跑失败的 release/npm」写成只看结论，于是**任何**因自身原因失败的发布运行都会被重跑两次——changelog 违规、tag 与版本常量不一致这类问题重跑不会好，只会产生两条一模一样的失败并把真正原因埋掉。现在按**步骤名**判定：只续跑失败步骤里含 `Require a green ci run for this commit` 的运行；读不出步骤列表就不动。`smoke/01` 同时钉住这条耦合——脚本里的 `GATE_STEP_NAME` 必须在两份 workflow 里都还有同名步骤，否则改名的回归是静默的（脚本会永远拒绝续跑，没有任何东西变红）。
+  |  本地 `smoke/01`（含两条新规则 + 红证：把 release.yml 的步骤改名 → `release-gate FAILED (... has no step named ...)`）、`smoke/31`（新增两条反例：因自身原因失败 → `did not stop at the ci gate`；步骤读不出 → `not rerunning it blindly`，红证为把门禁过滤去掉后两条都变红）、`smoke/05`（lint）全绿；全量套件由该 tag 的 CI 跑并由门禁强制
 2026-12-15  上一轮两份 CI 脚本里，「API 调用失败」和「API 成功返回空集」被 `2>/dev/null || true` 折成同一种结果。门禁侧后果最重：查询ci运行遇到一次 502，立刻被判成「这个提交从未跑过套件」——**假的、而且是指控性的**，同时把本来给的 90 分钟等待直接跳过；作业列表读不出来则被叫「unexplained failure」，把 API 故障说成代码结果。修复脚本侧同理：「还是不是最新运行」查不到就当作是（恰好绕过那条防旧运行复活的护栏），「有没有失败的 release 要续跑」查不到就打印「没有」。现在两处都保留退出码：查不到继续轮询，到时限点名 API 错误；修复脚本遇到未知就本轮不动（下一次 ci 完成会再触发它）。另给 `ci-rerun-cancelled.yml` 加了触发守卫：它的 `workflows:` 必须**恰好**是 `ci`——若哪天把 `release`/`npm` 填进去，就会「重跑 release → release 完成 → 再重跑」无限循环，有 token 时每圈都可能发布一次。
   |  `./smoke/31` 新增四条 API 故障注入（门禁的 runs/jobs、修复脚本的 newest/release）+ 红证：把任一处状态重新折掉，对应用例变红；`smoke/01` 的触发规则双向校准，`workflows: ["ci","release"]` → `release-gate FAILED (... a filter that names release or npm makes an unbounded rerun loop)`；`shellcheck -S warning` 对三个脚本零告警
 2026-12-14  0.1.92 自己上线时留了个真缺陷：`ci-rerun-cancelled` 里用 `[.workflow_runs[] | select(… )][0] | "\(.id)"` 取运行 id，空数组时 jq 输出的是**字符串 `null`**，于是「没有可续跑的运行」这条正常路径把 `/runs/null/rerun` 发给 API，工作流以 404 变红（实测 0.1.92 那次 tag 推送，run 49321000743）。修法两层：jq 选择改成 `if length == 0 then empty else … end`，并对取回的 id 做数字校验（不可用就 warn 并跳过）。同时把这段决策从 workflow 内联搬进 `scripts/ci-repair.sh`——内联在 YAML 里的逻辑没法被测试驱动，而这次的缺陷正是「一条应当无事发生的路径报了错」。

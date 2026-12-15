@@ -335,6 +335,12 @@ case "$*" in
     *"workflows/ci.yml/runs?branch="*)
         if [ -f "$REPAIR_DATA/fail-newest" ]; then echo 'gh: HTTP 503' >&2; exit 1; fi
         cat "$REPAIR_DATA/ci-newest.txt" 2>/dev/null || true ;;
+    # The STEP query (which steps a run had failing) shares the URL shape with
+    # the job query and is told apart by its jq filter, so it is matched first.
+    *'steps[]?'*)
+        rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
+        if [ -f "$REPAIR_DATA/fail-steps" ]; then echo 'gh: HTTP 500' >&2; exit 1; fi
+        cat "$REPAIR_DATA/steps-$rid.txt" 2>/dev/null || true ;;
     *"actions/runs/"*"/jobs?per_page=100"*)
         rid=$(printf '%s\n' "$*" | sed -n 's#.*actions/runs/\([0-9]*\)/jobs.*#\1#p')
         cat "$REPAIR_DATA/jobs-$rid.txt" 2>/dev/null || true ;;
@@ -409,10 +415,27 @@ repair_case third-attempt 0 'already rerun 2 time(s); giving up' no-post
 printf 'macos\tincomplete\nlinux\tsuccess\n' >"$repair_data/jobs-100.txt"
 repair_env failure 1
 repair_case unexplained 0 'failed without a failed or cancelled job' no-post
-# ci green, a release run stopped at the gate -> resume it.
+# ci green, a release run stopped at the gate -> resume it.  The step name is
+# what identifies "stopped at the gate": a run that failed for its own reason
+# must NOT be rerun (below), so the fixture has to carry the gate step.
 printf '555 1\n' >"$repair_data/release-runs.txt"
+printf 'Require a green ci run for this commit\n' >"$repair_data/steps-555.txt"
 repair_env success 1
 repair_case resume-release 0 'rerunning release run 555' expect-post
+# A release run that failed for its OWN reason must not be rerun.  This is the
+# rule that keeps the repair from laundering a real problem: ci being green says
+# nothing about a changelog violation, and rerunning that produces two identical
+# failures and hides the cause.
+printf '555 1\n' >"$repair_data/release-runs.txt"
+printf 'Enforce the changelog and tag discipline at the tag\n' >"$repair_data/steps-555.txt"
+repair_env success 1
+repair_case failed-elsewhere 0 'did not stop at the ci gate' no-post
+# ... and when the steps cannot be read, do not rerun blindly either.
+printf '555 1\n' >"$repair_data/release-runs.txt"
+: >"$repair_data/fail-steps"
+repair_env success 1
+repair_case steps-unreadable 0 'not rerunning it blindly' no-post
+rm -f "$repair_data/fail-steps"
 # ci green, nothing to resume -> no API mutation, and no `null` run id.
 repair_env success 1
 repair_case nothing-to-resume 0 'no failed npm run' no-post

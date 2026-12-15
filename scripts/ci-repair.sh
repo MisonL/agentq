@@ -110,6 +110,30 @@ if [ "$RUN_CONCLUSION" != success ]; then
     exit 0
 fi
 
+# Only a run that stopped AT THE CI GATE is ours to resume.  Without this
+# filter any failed release/npm run for the same sha would be rerun when ci
+# happens to be green -- including one that failed for its own reason (a
+# changelog violation, a missing tagged version), which a rerun cannot fix.
+# That is noise at best and, worse, it hides the real cause behind two
+# identical repeat failures.  The gate step is identified by NAME; if that name
+# ever changes, this guard goes quiet rather than rerunning the wrong thing,
+# and smoke/01 asserts the name still exists in both workflows.
+GATE_STEP_NAME='Require a green ci run for this commit'
+
+# Did this run fail at the gate?  Reads the failed run's jobs and looks for a
+# failed STEP with the gate's name.
+stopped_at_the_gate() { # $1=run id -> 0 yes, 1 no, 2 unreadable
+    _jobs=''
+    _status=0
+    _jobs=$(gh api "$api/runs/$1/jobs?per_page=100" \
+        --jq '[.jobs[] | .steps[]? | select(.conclusion == "failure") | .name] | .[]' 2>&1) || _status=$?
+    if [ "$_status" -ne 0 ]; then
+        printf '%s\n' "$_jobs" >&2
+        return 2
+    fi
+    printf '%s\n' "$_jobs" | grep -qxF -- "$GATE_STEP_NAME"
+}
+
 say "ci is green for $HEAD_SHA; checking the tag workflows"
 for wf in release npm; do
     # `// empty` matters: without it an empty selection prints `null`, which is
@@ -143,6 +167,19 @@ for wf in release npm; do
         warn "$wf run $run_id for $HEAD_SHA was already rerun $((attempt - 1)) time(s); leaving it"
         continue
     fi
+    gate_status=0
+    stopped_at_the_gate "$run_id" || gate_status=$?
+    case "$gate_status" in
+    0) ;;
+    1)
+        say "$wf run $run_id did not stop at the ci gate; leaving it alone (a rerun would not fix it)"
+        continue
+        ;;
+    *)
+        warn "could not read $wf run $run_id's steps; not rerunning it blindly"
+        continue
+        ;;
+    esac
     say "rerunning $wf run $run_id for $HEAD_SHA (attempt $attempt)"
     gh api -X POST "$api/runs/$run_id/rerun"
 done

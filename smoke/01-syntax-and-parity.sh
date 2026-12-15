@@ -2642,6 +2642,24 @@ if ! release_gate_reads "$release_gate_ci_fixture" 'actions/workflows/ci.yml/run
     release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
 fi
 rm -f "$release_gate_ci_fixture"
+# The repair script decides "did this run stop at the ci gate?" BY NAME, so the
+# name it carries must still be the step's name in both workflows.  A rename
+# would leave the script quietly declining to resume anything -- a silent
+# regression with no red anywhere.
+repair_gate_step=$(sed -n "s/^GATE_STEP_NAME='\\(.*\\)'$/\\1/p" "$root/scripts/ci-repair.sh" | head -1)
+if [ -z "$repair_gate_step" ]; then
+    printf '%s\n' 'release-gate FAILED (scripts/ci-repair.sh no longer declares GATE_STEP_NAME)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+else
+    for release_gate_candidate in "$release_gate_workflow" "$root/.github/workflows/npm.yml"; do
+        if ! grep -qF -- "name: $repair_gate_step" "$release_gate_candidate"; then
+            printf 'release-gate FAILED (%s has no step named [%s]; ci-repair.sh identifies the gate by that name and would never resume a stranded release)\n' \
+                "$(basename "$release_gate_candidate")" "$repair_gate_step" >&2
+            release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+        fi
+    done
+fi
+
 # The repair workflow must CALL its script too, for the same reason: logic that
 # lives in two places drifts, and logic inline in YAML cannot be driven by a
 # test.  Calibrated the same way (a comment that names the script is not a call).
