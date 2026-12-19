@@ -98,6 +98,11 @@ case "$*" in
       converge=$(cat "$self_dir/converge-record")
       if [ -f "$converge" ]; then
         jq -c '.state = "removed"' "$converge" > "$converge.tmp" && mv "$converge.tmp" "$converge"
+        # A receipt: without it, a stub whose converge branch never ran is
+        # indistinguishable from one that did -- and the assertions below are
+        # satisfied by the ORDINARY remove path as well (measured 2026-12-19:
+        # deleting the converge branch kept the case green).
+        : > "$self_dir/converge-hit"
       fi
     fi
     printf '%s 4.0.4\n' pueue
@@ -480,7 +485,18 @@ run_case w6d-remove remove 1004
 assert_rc w6d-remove 0
 assert_json w6d-remove '.removed == true'
 assert_json w6d-remove 'has("task_id")'
-rm -f "$work/tasks.json"
+# THE distinguishing field.  `{task_id, removed:true}` is what an ordinary,
+# non-converged remove returns, so the three assertions above are satisfied on
+# the normal path too -- they pin "a success carries a body" (the original
+# defect) but NOT that the recovery branch ran.  `recovered: true` is emitted
+# only when mark_request_removed found the record already converged.
+assert_json w6d-remove '.recovered == true'
+if [ ! -f "$work/converge-hit" ]; then
+    printf '%s\n' 'read-paths: the converge fixture never fired, so w6d-remove did not exercise the recovery branch it documents' >&2
+    failures=$((failures + 1))
+fi
+cases=$((cases + 1))
+rm -f "$work/tasks.json" "$work/converge-record" "$work/converge-hit"
 
 # ------------------------------------------------- native-Windows jq (CRLF)
 # W7. A jq whose stdout is in TEXT MODE writes CRLF.  That is not a quirk of a
@@ -541,6 +557,17 @@ rm -f "\$output_file"
 exit "\$status"
 SH
 chmod 700 "$windows_jq_directory/jq"
+
+# Positive control, copied from smoke/27 (which has had it since the CRLF case
+# was written): if the shim emits no inline CR it is just jq, and the three cases
+# below pass without ever touching the code path they exist for.  smoke/26's own
+# comments record that this exact trap fooled its first version.
+if ! printf '{"a":1}\n{"b":2}\n' | "$windows_jq_directory/jq" . |
+    od -An -c | grep -F '\r' >/dev/null; then
+    printf '%s\n' 'read-paths: the text-mode jq shim produced no inline CR; the CRLF cases below would pass without exercising it' >&2
+    exit 1
+fi
+cases=$((cases + 1))
 
 # The baseline first: without the shim the tombstone case must already pass, or
 # the CRLF case below would be proving nothing about CR.
@@ -1678,9 +1705,9 @@ fi
 # 162" while nothing had regressed.  A floor that is not platform-neutral is a
 # test that fails for the wrong reason, which this project treats as worse than
 # no test at all.
-if [ "$cases" -lt 157 ]; then
+if [ "$cases" -lt 161 ]; then
     printf 'read-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 157 >&2
+        "$cases" 161 >&2
     exit 1
 fi
 printf 'read-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"

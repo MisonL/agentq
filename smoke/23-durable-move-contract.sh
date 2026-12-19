@@ -221,6 +221,15 @@ expect_rejected 'missing value' \
     "Missing an argument for parameter 'SourcePath'." -SourcePath
 expect_rejected 'empty value' \
     "Cannot validate argument on parameter 'SourcePath'." -SourcePath '' -DestinationPath "$work/b" -DestinationDirectory "$work"
+# The SAME rule for the other two parameters.  Until 2026-12-19 only SourcePath
+# was exercised, so deleting ValidateNotNullOrEmpty() from DestinationPath left
+# this file green while it claimed "all three parameters are mandatory and must
+# be non-empty".  The expected message is ValidateNotNullOrEmpty's own: another
+# attribute that happens to refuse '' must not pass for the wrong reason.
+expect_rejected 'empty destination path' \
+    "Cannot validate argument on parameter 'DestinationPath'." -SourcePath "$work/a" -DestinationPath '' -DestinationDirectory "$work"
+expect_rejected 'empty destination directory' \
+    "Cannot validate argument on parameter 'DestinationDirectory'." -SourcePath "$work/a" -DestinationPath "$work/b" -DestinationDirectory ''
 expect_rejected 'unknown parameter' \
     "A parameter cannot be found that matches parameter name 'Bogus'." -SourcePath "$work/a" -DestinationPath "$work/b" -DestinationDirectory "$work" -Bogus x
 
@@ -282,6 +291,42 @@ if ! grep -q 'MoveFileReplaceExisting | MoveFileWriteThrough' "$asset"; then
     printf 'durable-move: MoveFileEx no longer uses MoveFileWriteThrough\n' >&2
     failures=$((failures + 1))
 fi
+
+# ... and the ORDER of the three steps is the whole point of this asset: flush
+# the SOURCE, rename, then flush the destination DIRECTORY -- a rename is not
+# durable until the directory entry itself is flushed.  Until 2026-12-19 nothing
+# asserted the composition: deleting the final FlushPath(destinationDirectory,
+# true) kept every case green, because this file only grepped the constant and
+# the two helper bodies.
+cases=$((cases + 1))
+move_body=$(awk '/public static void MoveAndFlush\(/ { inside = 1 } inside { print } inside && /^    }$/ { exit }' "$asset")
+move_gaps=0
+[ -n "$move_body" ] || { printf '%s\n' 'durable-move: MoveAndFlush is no longer defined in the asset' >&2; move_gaps=$((move_gaps + 1)); }
+if [ -n "$move_body" ]; then
+    # `|| true` on each: under set -e -o pipefail a grep with no match aborts the
+    # whole script with NO message (measured: the first draft of this block exited
+    # 1 silently on the missing-step mutation instead of reporting it).
+    step_source=$(printf '%s\n' "$move_body" | grep -n 'FlushPath(sourcePath, false)' | head -1 | cut -d: -f1) || true
+    step_rename=$(printf '%s\n' "$move_body" | grep -n 'MoveFileEx(sourcePath, destinationPath' | head -1 | cut -d: -f1) || true
+    step_dir=$(printf '%s\n' "$move_body" | grep -n 'FlushPath(destinationDirectory, true)' | head -1 | cut -d: -f1) || true
+    if [ -z "$step_source" ] || [ -z "$step_rename" ] || [ -z "$step_dir" ]; then
+        printf 'durable-move: MoveAndFlush is missing a step (source %s, rename %s, directory %s)\n' \
+            "${step_source:-none}" "${step_rename:-none}" "${step_dir:-none}" >&2
+        move_gaps=$((move_gaps + 1))
+    elif [ "$step_source" -ge "$step_rename" ] || [ "$step_rename" -ge "$step_dir" ]; then
+        printf 'durable-move: MoveAndFlush performs its steps out of order (source %s, rename %s, directory %s)\n' \
+            "$step_source" "$step_rename" "$step_dir" >&2
+        move_gaps=$((move_gaps + 1))
+    fi
+    case "$move_body" in
+        *'MoveFileEx(sourcePath, destinationPath, MoveFileReplaceExisting | MoveFileWriteThrough)'*) ;;
+        *)
+            printf '%s\n' 'durable-move: the MoveFileEx CALL no longer passes the write-through flags (the constant existing elsewhere in the file is not enough)' >&2
+            move_gaps=$((move_gaps + 1))
+            ;;
+    esac
+fi
+[ "$move_gaps" -eq 0 ] || failures=$((failures + 1))
 
 # --- the C# body must compile under C# 5 (2026-10-24) ------------------------
 # The Add-Type block above is 3.3 KB of C# and NOTHING had ever compiled it:

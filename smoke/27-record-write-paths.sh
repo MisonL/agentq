@@ -240,7 +240,13 @@ assert_err_has s3 'refusing to enqueue it again'
 clear_runtime
 write_stub "$empty_tasks"
 put_record "$submit_id" adding null null
-run_case r1 remove --request "$submit_id" --confirm
+# Invoked under umask 022 on purpose: the assertion further down is that the
+# quarantine directory is 0700 because the SERVER narrows it, not because the
+# caller's umask happened to be restrictive.  Under a 077 umask (common in CI
+# containers) the assertion passed even with both the server's `umask 077`
+# subshell and its `chmod 700` deleted; 022 is the shape that exposes the
+# defect, as smoke/12 says for the same rule.
+( umask 022; run_case r1 remove --request "$submit_id" --confirm )
 assert_rc r1 0
 assert_json r1 '.retired == true and .request_id == "'"$submit_id"'"'
 cases=$((cases + 1))
@@ -1123,6 +1129,27 @@ if [ "$(count_records)" != 1 ]; then
     failures=$((failures + 1))
 fi
 cases=$((cases + 1))
+# By NAME, not just by count.  A prune that deleted the fresh 0-day tombstone and
+# kept one of the old ones would satisfy `count == 1` while destroying the only
+# record that the just-removed request id was ever used (measured 2026-12-19:
+# the count assertion could not tell a wrong survivor from the right one).
+for tombstone_expectation in \
+    "AQCAN-0000000000001.json:keep" \
+    "AQCAN-0000000000002.json:prune" \
+    "AQCAN-0000000000003.json:prune"; do
+    tombstone_name=${tombstone_expectation%%:*}
+    tombstone_want=${tombstone_expectation##*:}
+    tombstone_path="$work/data/agentq-requests/.tombstones/$tombstone_name"
+    if [ "$tombstone_want" = keep ] && [ ! -e "$tombstone_path" ]; then
+        printf 'write-paths t1: the %s tombstone was pruned, but it is the youngest and must survive\n' "$tombstone_name" >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$tombstone_want" = prune ] && [ -e "$tombstone_path" ]; then
+        printf 'write-paths t1: the %s tombstone survived although it is past the retention boundary\n' "$tombstone_name" >&2
+        failures=$((failures + 1))
+    fi
+done
+cases=$((cases + 1))
 tombstone_count=$(find "$work/data/agentq-requests/.tombstones" -maxdepth 1 -name '*.json' ! -path '*/.legacy-orphans/*' -not -path '*/.legacy-orphans' | wc -l | tr -d ' ')
 if [ "$tombstone_count" -ne 1 ]; then
     printf 'write-paths t1: expected 1 tombstone (AQCAN-2 at 45d and AQCAN-3 at 30.5d pruned), got %s\n' "$tombstone_count" >&2
@@ -1484,9 +1511,9 @@ fi
 # 162" while nothing had regressed.  A floor that is not platform-neutral is a
 # test that fails for the wrong reason, which this project treats as worse than
 # no test at all.
-if [ "$cases" -lt 181 ]; then
+if [ "$cases" -lt 211 ]; then
     printf 'write-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 181 >&2
+        "$cases" 211 >&2
     exit 1
 fi
 printf 'write-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"

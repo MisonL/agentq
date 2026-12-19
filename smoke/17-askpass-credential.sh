@@ -8,7 +8,11 @@
 #   * with no source configured nothing changes -- BatchMode=yes, askpass never
 #     invoked, ssh left to fail fast;
 #   * an authentication failure is classified and explained differently
-#     depending on whether a source was configured.
+#     depending on whether a source was configured (case 2d drives the failing
+#     SOURCE; before 2026-12-19 only the no-source message was ever asserted);
+#   * the credential source is in place BEFORE the platform probe, which is
+#     itself an ssh call -- case 2c leaves the platform to be detected, so the
+#     probe must authenticate through the source to get anywhere.
 #
 # What this does NOT prove:
 #   * account-password authentication.  The sandbox authenticates with a
@@ -166,8 +170,14 @@ sshd_pid=$(cat "$ssh_dir/sshd.pid" 2>/dev/null || printf '')
 [ -n "$sshd_pid" ] || { printf '%s\n' 'the sandbox sshd wrote no pid file' >&2; exit 1; }
 
 mkdir -p "$work/bin"
+# The wrapper also records the argv it was handed.  Without that, "BatchMode=yes
+# with no source, BatchMode=no with one" -- a claim in this file's own header --
+# was never observed anywhere: the only signals available were the exit code and
+# whether authentication succeeded, and both look identical when ssh happens to
+# fail for another reason (measured 2026-12-19 while auditing this check).
 cat > "$work/bin/ssh" <<EOF
 #!/bin/sh
+printf '%s\n' "\$*" >> "$work/ssh-argv.log"
 exec /usr/bin/ssh -F none -p $port -i "$ssh_dir/id" \\
     -o UserKnownHostsFile="$ssh_dir/known_hosts" \\
     -o StrictHostKeyChecking=no -o IdentitiesOnly=yes "\$@"
@@ -209,12 +219,26 @@ chmod 700 "$work/askpass.sh"
 # BatchMode=yes disables passphrase querying too, so this must fail on
 # authentication, and askpass must never be consulted.
 : > "$work/askpass.log"
+: > "$work/ssh-argv.log"
 status=0
 env -u AGENTQ_ASKPASS -u AGENTQ_PASSWORD -u AGENTQ_PASSWORD_PROMPT \
     AGENTQ_SSH="$work/bin/ssh" AGENTQ_HOST=127.0.0.1 \
     AGENTQ_REMOTE_PLATFORM=unix AGENTQ_CONFIG="$work/absent-config" \
     "$client" status >"$work/out1" 2>"$work/err1" || status=$?
 cases=1
+# BatchMode must actually be YES on the wire.  `class=authentication` alone does
+# not prove it: ssh fails with Permission denied either way, and with a
+# controlling terminal a missing BatchMode=yes turns this into a PROMPT that
+# hangs instead of a fast refusal -- which this case would not notice.
+if ! grep -qF -- '-o BatchMode=yes' "$work/ssh-argv.log"; then
+    printf 'askpass-credential: with no credential source ssh was called without BatchMode=yes: %s\n' \
+        "$(tr '\n' '|' < "$work/ssh-argv.log" | head -c 300)" >&2
+    failures=$((failures + 1))
+fi
+if grep -qF -- '-o BatchMode=no' "$work/ssh-argv.log"; then
+    printf '%s\n' 'askpass-credential: BatchMode=no reached ssh although no credential source is configured' >&2
+    failures=$((failures + 1))
+fi
 if [ "$status" -eq 0 ]; then
     printf 'askpass-credential: a passphrase-protected key was used with no credential source (exit 0)\n' >&2
     failures=$((failures + 1))
@@ -231,9 +255,13 @@ if [ -s "$work/askpass.log" ]; then
 fi
 
 # --- 2. with AGENTQ_ASKPASS: the protocol runs end to end -----------------
-# The remote platform is pinned so the probe does not have to guess, but the
-# probe still runs and still authenticates -- which is the point: the credential
-# source has to be in place BEFORE the probe, or nothing downstream is reached.
+# The remote platform is pinned here, so the PLATFORM PROBE does NOT run in this
+# case: with AGENTQ_REMOTE_PLATFORM=unix the client skips probing entirely
+# (measured 2026-12-19: `initialize_remote_platform_by_probe` returns at once
+# for any platform other than `auto`).  The earlier version of this comment
+# claimed "the probe still runs and still authenticates" -- that was false, and
+# nothing here could tell.  The probe IS exercised now, in case 2c below,
+# where the platform is left to be detected.
 #
 # submit comes first, not status: the `agentq` group does not exist on a fresh
 # queue, and only submit creates it.  A status on a virgin queue is a
@@ -241,6 +269,7 @@ fi
 workdir="$work/workdir"
 mkdir -p "$workdir"
 : > "$work/askpass.log"
+: > "$work/ssh-argv.log"
 run_protocol() {
     env -u AGENTQ_PASSWORD -u AGENTQ_PASSWORD_PROMPT \
         AGENTQ_SSH="$work/bin/ssh" AGENTQ_HOST=127.0.0.1 \
@@ -278,6 +307,82 @@ if [ ! -x "$work/askpass.sh" ]; then
     printf '%s\n' 'askpass-credential: the user-supplied askpass program was removed' >&2
     failures=$((failures + 1))
 fi
+# It must also have been CONSULTED.  Until 2026-12-19 the log was only ever
+# asserted EMPTY (case 1), so "was it invoked, and for what" -- the file's own
+# words -- was never observed on the success path either.
+cases=$((cases + 1))
+if [ ! -s "$work/askpass.log" ]; then
+    printf '%s\n' 'askpass-credential: the user-supplied askpass program was never invoked, although it was the configured source' >&2
+    failures=$((failures + 1))
+fi
+# ... and ssh must have been told to ask (BatchMode=no).  Without it ssh would
+# not query the helper at all and the success would be an accident.
+cases=$((cases + 1))
+if ! grep -qF -- '-o BatchMode=no' "$work/ssh-argv.log"; then
+    printf 'askpass-credential: with a credential source ssh was not called with BatchMode=no: %s\n' \
+        "$(tr '\n' '|' < "$work/ssh-argv.log" | head -c 300)" >&2
+    failures=$((failures + 1))
+fi
+
+# --- 2d. a configured source that FAILS is explained differently -----------
+# The header's third bullet ("an authentication failure is classified and
+# explained differently depending on whether a source was configured") had no
+# case at all until 2026-12-19: only case 1 (no source) asserted the message.
+# A source that answers with the wrong secret must still fail on authentication,
+# and the explanation must name the configured source rather than advise
+# installing a key.
+wrong_askpass="$work/askpass-wrong.sh"
+cat > "$wrong_askpass" <<'WRONG'
+#!/bin/sh
+printf '%s\n' 'not-the-passphrase'
+WRONG
+chmod 700 "$wrong_askpass"
+cases=$((cases + 1))
+wrong_status=0
+env -u AGENTQ_PASSWORD -u AGENTQ_PASSWORD_PROMPT \
+    AGENTQ_SSH="$work/bin/ssh" AGENTQ_HOST=127.0.0.1 \
+    AGENTQ_REMOTE_PLATFORM=unix AGENTQ_CONFIG="$work/absent-config" \
+    AGENTQ_ASKPASS="$wrong_askpass" \
+    "$client" status >"$work/out-wrong" 2>"$work/err-wrong" || wrong_status=$?
+if [ "$wrong_status" -eq 0 ]; then
+    printf '%s\n' 'askpass-credential: a wrong passphrase from the configured source was accepted' >&2
+    failures=$((failures + 1))
+fi
+if ! grep -qF 'even though a credential source' "$work/err-wrong"; then
+    printf 'askpass-credential: a failing configured source was not explained as such: %s\n' \
+        "$(tr '\n' '|' < "$work/err-wrong" | head -c 300)" >&2
+    failures=$((failures + 1))
+fi
+
+# Recorded here because 2c truncates the log: the summary used to print a
+# hard-coded `askpass=invoked`, which said nothing about whether it was true.
+askpass_prompts=$(wc -l < "$work/askpass.log" | tr -d '[:space:]')
+
+# --- 2c. the platform PROBE runs, and it needs the credential source --------
+# This is the case the old comment claimed to be testing.  The platform is NOT
+# pinned, so the client must probe the target -- and that probe is an ssh call
+# of its own, made BEFORE anything else.  If the credential source were
+# resolved after the probe, this case fails (no credentials -> the probe hits
+# BatchMode=yes -> Permission denied), while every other case in this file
+# would still pass: they all pin the platform.
+cases=$((cases + 1))
+: > "$work/askpass.log"
+: > "$work/ssh-argv.log"
+probe_status=0
+env -u AGENTQ_PASSWORD -u AGENTQ_PASSWORD_PROMPT \
+    AGENTQ_SSH="$work/bin/ssh" AGENTQ_HOST=127.0.0.1 \
+    AGENTQ_CONFIG="$work/absent-config" \
+    AGENTQ_ASKPASS="$work/askpass.sh" \
+    "$client" status >"$work/out2c" 2>"$work/err2c" || probe_status=$?
+if [ "$probe_status" -ne 0 ]; then
+    printf 'askpass-credential: the platform-probe path failed (exit %s): %s\n' \
+        "$probe_status" "$(head -c 200 "$work/err2c")" >&2
+    failures=$((failures + 1))
+fi
+if [ ! -s "$work/askpass.log" ]; then
+    printf '%s\n' 'askpass-credential: the platform probe authenticated without consulting the credential source -- the ordering it was written for is not proven' >&2
+    failures=$((failures + 1))
+fi
 
 # --- 2b. the AGENTQ_PASSWORD source: end to end, and nothing left behind -----
 # Until 2026-10-05 this source had ZERO coverage: AGENTQ_PASSWORD appeared in
@@ -293,6 +398,7 @@ fi
 # this check can name, rather than a hope about whatever else is in /tmp.
 password_tmp="$work/password-tmp"
 mkdir -p "$password_tmp"
+: > "$work/ssh-argv.log"
 run_protocol_password() {
     env -u AGENTQ_ASKPASS -u AGENTQ_PASSWORD_PROMPT \
         TMPDIR="$password_tmp" \
@@ -310,6 +416,20 @@ pw_submit_status=0
 pw_submit_out=$(run_protocol_password submit --workdir "$workdir" \
     --request-id smoke-askpass-request-0002 -- sh -c 'echo password-ok') || pw_submit_status=$?
 pw_task_id=$(printf '%s' "$pw_submit_out" | jq -r '.task_id // empty' 2>/dev/null || printf '')
+# The two sources differ in HOW the secret reaches ssh, and this case must show
+# that difference: AGENTQ_PASSWORD goes through the client's OWN wrapper, so the
+# user's program must stay untouched.  Without this the two sources would be the
+# same test twice.
+cases=$((cases + 1))
+if [ -s "$work/askpass.log" ]; then
+    printf 'askpass-credential: the AGENTQ_PASSWORD source consulted the AGENTQ_ASKPASS program (%s)\n' \
+        "$(tr '\n' '|' < "$work/askpass.log" | head -c 200)" >&2
+    failures=$((failures + 1))
+fi
+if ! grep -qF -- '-o BatchMode=no' "$work/ssh-argv.log"; then
+    printf '%s\n' 'askpass-credential: the AGENTQ_PASSWORD source did not reach ssh with BatchMode=no' >&2
+    failures=$((failures + 1))
+fi
 cases=$((cases + 1))
 if [ "$pw_submit_status" -ne 0 ] || [ -z "$pw_task_id" ]; then
     printf 'askpass-credential: submit over AGENTQ_PASSWORD failed (exit %s): %s\n' \
@@ -371,4 +491,4 @@ if [ "$failures" -ne 0 ]; then
     printf 'askpass-credential: %s failure(s)\n' "$failures" >&2
     exit 1
 fi
-printf 'askpass-credential checks passed: sshd=real cases=%s askpass=invoked protocol=submit/wait source=askpass+password\n' "$cases"
+printf 'askpass-credential checks passed: sshd=real cases=%s askpass-prompts=%s protocol=submit/wait source=askpass+password+probe\n' "$cases" "$askpass_prompts"

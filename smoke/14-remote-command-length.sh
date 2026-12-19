@@ -79,6 +79,69 @@ command_line_length() {
 
 # extract_between <file> <start-marker> <end-marker>
 # Prints the text strictly between the two markers, exclusive.
+# extract_function <file> <"name() {"> -> the whole function, marker line through
+# the closing `}` at column 0.  extract_between above stops at the FIRST `}`,
+# which is right for a one-expression constant but wrong for a shell function:
+# the Windows protocol probe carries a PowerShell script full of braces, so
+# extract_between returned only its first two lines and the routing assertions
+# below would have reported a false red (measured 2026-12-19).
+extract_function() {
+    awk -v marker="$2" '
+        $0 == marker { in_fn = 1 }
+        in_fn { print }
+        in_fn && $0 == "}" { exit }
+    ' "$1"
+}
+
+# extract_ps_function <ps1> <"function Name {"> -> the whole function.
+# The column-0 `}` rule fails for PowerShell too: these functions embed
+# here-strings (@' ... '@) whose contents include braces at column 0
+# (Get-WindowsAgentQProtocolProbeCommand has `}` on its own line at 3201,
+# measured 2026-12-19), so the extraction stopped 8 lines in and the routing
+# assertion reported a false red.  This tracks here-string regions and brace
+# depth instead.
+extract_ps_function() {
+    python3 - "$1" "$2" <<'PYEOFPS'
+import io, sys
+path, marker = sys.argv[1], sys.argv[2]
+lines = io.open(path, encoding="utf-8").read().splitlines()
+start = None
+for i, line in enumerate(lines):
+    if line.strip() == marker.strip():
+        start = i
+        break
+if start is None:
+    sys.exit(0)
+depth = 0
+in_here = None
+out = []
+for line in lines[start:]:
+    out.append(line)
+    if in_here is not None:
+        if line.startswith(in_here):
+            in_here = None
+        continue
+    stripped = line.rstrip()
+    if stripped.endswith("@'") or stripped.endswith('@"'):
+        in_here = "'@" if stripped.endswith("@'") else '"@'
+        continue
+    depth += line.count("{") - line.count("}")
+    if depth <= 0 and len(out) > 1:
+        break
+sys.stdout.write("\n".join(out) + "\n")
+PYEOFPS
+}
+
+# body_contains <text> <needle> -- literal substring test.  NOT `printf | grep -q`:
+# smoke/01's repo_pipes rule rejects that shape (pipefail + quiet grep => SIGPIPE
+# on the writer => a FOUND match reads as absent), and this file is subject to it.
+body_contains() {
+    case "$1" in
+        *"$2"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 extract_between() {
     python3 - "$1" "$2" "$3" <<'PY'
 import io, sys
@@ -166,6 +229,41 @@ if grep -q -- '-EncodedCommand' <<< "$platform_probe_body"; then
     printf 'POSIX client: Windows platform probe puts the script on the command line (-EncodedCommand)\n' >&2
     failures=$((failures + 1))
 fi
+# 2b. POSIX client: the WINDOWS AGENTQ PROTOCOL probe.
+#
+# This is the site the whole file was written for, and it was MISSING: the
+# protocol probe is the command whose line measured 8,658 characters before the
+# fix, yet site 2 only routed the PLATFORM probe through the helpers.  Site 1
+# measures the shared constant itself, so an edit that put `-EncodedCommand`
+# back into THIS function -- leaving the constant untouched -- kept every length
+# green (measured on a mutated copy: all sites reported ok).  The fix and the
+# regression live in the caller, so the caller is what must be asserted.
+protocol_probe_body=$(extract_function "$posix_client" 'windows_agentq_protocol_probe_command() {')
+if [ -z "$protocol_probe_body" ]; then
+    printf '%s\n' 'POSIX client: windows_agentq_protocol_probe_command could not be extracted -- the routing assertions below would test nothing' >&2
+    failures=$((failures + 1))
+fi
+for routing_marker in make_windows_probe_script_file windows_probe_command_line; do
+    if ! body_contains "$protocol_probe_body" "$routing_marker"; then
+        printf 'POSIX client: the Windows protocol probe no longer routes through %s\n' "$routing_marker" >&2
+        failures=$((failures + 1))
+    fi
+done
+if body_contains "$protocol_probe_body" '-EncodedCommand'; then
+    printf '%s\n' 'POSIX client: the Windows protocol probe puts the script on the command line (-EncodedCommand)' >&2
+    failures=$((failures + 1))
+fi
+# Calibration: the marker list must be able to go red.  A body without the
+# routing call has to fail the loop above, and the real body must pass it.
+if body_contains "windows_probe_prepared_command_line='powershell.exe -EncodedCommand x'" 'make_windows_probe_script_file'; then
+    printf '%s\n' 'remote-command-length: the routing calibration is broken (a body with no helper call matched)' >&2
+    failures=$((failures + 1))
+fi
+if ! body_contains 'make_windows_probe_script_file x' 'make_windows_probe_script_file'; then
+    printf '%s\n' 'remote-command-length: the routing calibration rejects a body that calls the helper' >&2
+    failures=$((failures + 1))
+fi
+
 # Both probes share one command line, so it is measured once (site 1) rather than
 # counted twice; report it here so the four-site layout stays legible.  The
 # verdict is recomputed rather than printed as a hard-coded ok -- the first
@@ -176,7 +274,9 @@ if [ "${#probe_cmdline}" -gt "$budget" ]; then
 else
     probe_cmdline_verdict='ok'
 fi
-sites=$((sites + 1))
+# NOT counted as a site: nothing is measured here that site 1 did not measure.
+# The first version both counted it and could print `ok` after site 1 said OVER,
+# which inflated sites and contradicted itself.
 printf '%-46s %6s chars  (budget %s)  %s\n' \
     'POSIX client: Windows platform probe' "${#probe_cmdline}" "$budget" "$probe_cmdline_verdict"
 
@@ -210,7 +310,41 @@ else
     failures=$((failures + 1))
 fi
 
-# 5. Windows client: the launcher argument wrapper.
+# 4b. Windows client: the same routing assertion on the twin.
+#
+# The POSIX half proved that a site can exist for the CONSTANT while the
+# CALLER regresses; the Windows client has the identical shape (one constant,
+# two probe builders), so the same hole was open there.  Asserting only one side
+# is this repo's recurring mistake -- two implementations of one contract, and a
+# rule written for one of them.
+win_protocol_body=$(extract_ps_function "$windows_client" 'function Get-WindowsAgentQProtocolProbeCommand {')
+if [ -z "$win_protocol_body" ]; then
+    printf '%s\n' 'Windows client: Get-WindowsAgentQProtocolProbeCommand could not be extracted' >&2
+    failures=$((failures + 1))
+fi
+if ! body_contains "$win_protocol_body" '$script:WindowsProbeCommandLine'; then
+    printf '%s\n' 'Windows client: the Windows protocol probe no longer uses the shared command line' >&2
+    failures=$((failures + 1))
+fi
+if body_contains "$win_protocol_body" '-EncodedCommand'; then
+    printf '%s\n' 'Windows client: the Windows protocol probe puts the script on the command line (-EncodedCommand)' >&2
+    failures=$((failures + 1))
+fi
+# The twin's PLATFORM probe builder is a separate function that must route the
+# same way (symmetry with site 2; measured 2026-12-19: replacing its Command with
+# an inline string left every site green).
+win_platform_body=$(extract_ps_function "$windows_client" 'function Get-WindowsProbeCommand {')
+if [ -z "$win_platform_body" ]; then
+    printf '%s\n' 'Windows client: Get-WindowsProbeCommand could not be extracted' >&2
+    failures=$((failures + 1))
+fi
+if ! body_contains "$win_platform_body" 'Command = $script:WindowsProbeCommandLine'; then
+    printf '%s\n' 'Windows client: the Windows platform probe no longer uses the shared command line' >&2
+    failures=$((failures + 1))
+fi
+
+# 5. Windows client: the launcher argument wrapper
+
 #
 # This site was missing, and its absence was invisible: the check counted four
 # sites and the Windows client's OWN launcher wrapper -- a different string from
@@ -423,10 +557,55 @@ else
     fi
     printf '%-46s %6s chars  (ceiling %s)  ok\n' 'Windows stdin-script bound (twins)' "$windows_stdin_limit_posix" "$windows_stdin_ceiling"
 fi
+# ... and the ACTUAL enforcement of property 3: the `--stdin-script` bound.
+#
+# The two assertions above anchor on `windows_command_length`, which sums the
+# NON-OPTION argv of a normal submit (`for windows_argument in "$@"`) -- and a
+# `--stdin-script` submit has ZERO such args (`[ "$#" -eq 0 ] || fail`), so that
+# accumulator is 0 and its guard can never fire on the path this site is about.
+# The bound is enforced on the BASE64 LENGTH instead.  Until 2026-12-19 nothing
+# in this file looked at that guard: deleting it kept every site green while the
+# shipped clients silently accepted scripts whose tail Pueue cuts at 8191
+# characters (the very defect site 10 documents).
+posix_stdin_guard_rc=0
+awk '
+    /stdin_script_limit=\$stdin_script_windows_limit/ { anchor = NR }
+    anchor && NR > anchor && NR - anchor <= 20 &&
+        /\$\{#stdin_script_b64\}" -gt "\$stdin_script_limit/ { seen = 1 }
+    anchor && NR > anchor && NR - anchor <= 20 && /fail "the script is too large/ { named = 1 }
+    END { exit (anchor && seen && named) ? 0 : 1 }
+' "$posix_client" || posix_stdin_guard_rc=$?
+if [ "$posix_stdin_guard_rc" -ne 0 ]; then
+    printf '%s\n' 'POSIX client: the --stdin-script size refusal is missing, or no longer compares the base64 length against stdin_script_limit -- a script past the Windows ceiling is accepted and its tail is cut by pueued' >&2
+    failures=$((failures + 1))
+fi
+ps_stdin_guard=$(python3 - "$windows_client" <<'PYEOF9'
+import io, re, sys
+src = io.open(sys.argv[1], encoding="utf-8").read()
+i = src.find('$stdinScriptLimit = if')
+if i < 0:
+    sys.stdout.write("missing")
+    sys.exit(0)
+window = src[i:i + 12000]
+if not re.search(r'\$scriptBase64\.Length\s+-gt\s+\$stdinScriptLimit', window):
+    sys.stdout.write("not-compared")
+elif 'the script is too large for --stdin-script' not in window:
+    sys.stdout.write("no-message")
+else:
+    sys.stdout.write("ok")
+PYEOF9
+)
+if [ "$ps_stdin_guard" != ok ]; then
+    printf 'Windows client: the --stdin-script size refusal is %s -- a script past the ceiling is accepted and pueued cuts its tail\n' \
+        "$ps_stdin_guard" >&2
+    failures=$((failures + 1))
+fi
+
 # The enforcement site.  Anchored on the guard's own accumulator rather than on
 # its `if ... = windows` line: eight such lines exist in this client, so a rule
 # armed by the first one reported the guard missing WHILE the guard was there
-# (measured on the rule's first run).  A fixed LINE WINDOW is the weak part --
+# (measured on the rule's first run).  This is the STORED-ARGV ceiling (the
+# normal submit path), a DIFFERENT bound from the --stdin-script one above.  A fixed LINE WINDOW is the weak part --
 # the variable and its comparison are 15 lines apart today and an unrelated
 # edit can move them -- so the window is generous (25) and what it proves is
 # that the comparison reads THIS accumulator, not some other length.

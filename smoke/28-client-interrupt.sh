@@ -274,7 +274,19 @@ if [ "$hang_reached" -ne 1 ]; then
     failures=$((failures + 1))
 else
     kill -TERM "$hang_client_pid" 2>/dev/null || true
+    hang_term_start=$(date +%s)
     wait "$hang_client_pid" 2>/dev/null || hang_status=$?
+    # The signal has to be acted on NOW, not when the child finishes.  Without
+    # this bound the case proved only "eventually 130 and no orphan": the stub
+    # sleeps 30s, so a client that waits for ssh to return before running its
+    # trap passes every assertion here -- and that is exactly the defect the
+    # sibling foreground case was written for (measured there: 31s to react).
+    hang_term_elapsed=$(( $(date +%s) - hang_term_start ))
+    if [ "$hang_term_elapsed" -gt 5 ]; then
+        printf 'client-interrupt: SIGTERM during wait --timeout took %ss to act on; the remote wait may hold the operation lock that whole time\n' \
+            "$hang_term_elapsed" >&2
+        failures=$((failures + 1))
+    fi
     if [ "$hang_status" -ne 130 ]; then
         printf 'client-interrupt: SIGTERM during wait --timeout exited %s, expected 130\n' "$hang_status" >&2
         failures=$((failures + 1))
@@ -559,6 +571,14 @@ else
         failures=$((failures + 1))
     fi
     probe_ssh_pid=$(cat "$work/ssh-probe-pid" 2>/dev/null || true)
+    # An unreadable pid file must not silently cancel the orphan assertion: the
+    # other two cases in this file count it as a failure (hang_ssh_pid above),
+    # and this one is the only place the shape differed (measured 2026-12-19 --
+    # dropping the stub's pid write removed the assertion with the check green).
+    if [ -z "$probe_ssh_pid" ]; then
+        printf '%s\n' 'client-interrupt: the sshp probe stub did not record its pid; the orphan assertion cannot run' >&2
+        failures=$((failures + 1))
+    fi
     if [ -n "$probe_ssh_pid" ] && kill -0 "$probe_ssh_pid" 2>/dev/null; then
         sleep 0.3
         if kill -0 "$probe_ssh_pid" 2>/dev/null; then

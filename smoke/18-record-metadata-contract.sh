@@ -223,6 +223,20 @@ case_wellformed "$good_id.json" "$(record_json "$good_id")"
 run_case base wellformed status
 run_case variant wellformed status
 compare_case wellformed
+# ACCEPTED is a property of one side, not a comparison.  In a default run base
+# and variant are the same asset, so compare_case passes when BOTH reject a valid
+# record -- measured 2026-12-19: making the record scan refuse `state=accepted`
+# left this file entirely green.  The absolute assertion is deliberately "not
+# refused": the fixture has no Pueue task for the record, and pinning the exact
+# rc for a record whose task is absent would pin the harness, not the contract.
+cases=$((cases + 1))
+wellformed_rc=$(cat "$work/variant.wellformed.rc")
+if [ "$wellformed_rc" = 2 ] ||
+    grep -qF 'invalid AgentQ request record' "$work/variant.wellformed.err"; then
+    printf 'records-contract wellformed: a well-formed record was REFUSED (exit %s): %s\n' \
+        "$wellformed_rc" "$(head -3 "$work/variant.wellformed.err" | tr '\n' '|')" >&2
+    failures=$((failures + 1))
+fi
 
 # 2. Malformed JSON.
 case_wellformed AQBADJSON-0000000001.json '{ this is not json'
@@ -396,6 +410,9 @@ for side in base variant; do
     find "$legacy_dir/.tombstones" -maxdepth 1 -name '*.json' -delete
     rm -rf "$legacy_dir/.legacy-orphans"
     printf '%s\n' "$(record_json '.aaaaaaaaaaaaaaa')" > "$legacy_dir/.aaaaaaaaaaaaaaa.json"
+    # A copy of the bytes, so the quarantined file can be compared against what
+    # was planted: "the file is still there" is not "the file is intact".
+    [ "$side" = base ] && printf '%s\n' "$(record_json '.aaaaaaaaaaaaaaa')" > "$work/legacy-planted-a.json"
     printf '%s\n' "$(record_json '_aaaaaaaaaaaaaaa')" > "$legacy_dir/_aaaaaaaaaaaaaaa.json"
     printf '%s\n' "$(record_json '.agentqtmp.aaaaaaaaaaaaaaaa')" > "$legacy_dir/.agentqtmp.aaaaaaaaaaaaaaaa.json"
     # A REAL temp record must be left alone (the pruner owns it): wrong id
@@ -404,12 +421,29 @@ for side in base variant; do
 done
 ( umask 022; run_case base legacyquarantine status; run_case variant legacyquarantine status )
 cases=$((cases + 1))
+# The command must SUCCEED.  The block below only looks at where the files ended
+# up, so a quarantine that moved the files and then exited 2 -- the "refused
+# instead of quarantined" shape this code exists to avoid -- passed every
+# assertion here (measured 2026-12-19).
+for side in base variant; do
+    if [ "$(cat "$work/$side.legacyquarantine.rc")" != 0 ]; then
+        printf 'records-contract (legacy quarantine): %s exited %s, expected 0 -- quarantining must not fail the command\n' \
+            "$side" "$(cat "$work/$side.legacyquarantine.rc")" >&2
+        failures=$((failures + 1))
+    fi
+done
 legacy_problem=''
 for side in base variant; do
     d="$work/$side/data/agentq-requests"
     for name in '.aaaaaaaaaaaaaaa.json' '_aaaaaaaaaaaaaaa.json' '.agentqtmp.aaaaaaaaaaaaaaaa.json'; do
         [ -e "$d/.legacy-orphans/$name" ] || legacy_problem="$legacy_problem $side-missing:$name"
         [ ! -e "$d/$name" ] || legacy_problem="$legacy_problem $side-left:$name"
+        # Byte-for-byte: a quarantine that rewrites the record on the way in
+        # keeps every path assertion above true.
+        if [ -e "$d/.legacy-orphans/$name" ] && [ "$name" = '.aaaaaaaaaaaaaaa.json' ]; then
+            cmp -s "$d/.legacy-orphans/$name" "$work/legacy-planted-a.json" ||
+                legacy_problem="$legacy_problem $side-bytes-changed:$name"
+        fi
     done
     # The temp record must NOT be quarantined: it is this server's own
     # transient file, and the temp pruner (not this function) owns its fate.
@@ -461,14 +495,38 @@ for ws_probe in 41 09 0a0d0c0b c2a0 e38080 c285; do
         failures=$((failures + 1))
         continue
     }
-    run_case variant "workdir_$ws_probe" submit --workdir "$ws_value" --request-id AQQWSDIR-0000000001 -- true
+    run_case variant "workdir_$ws_probe" submit --workdir "$ws_value" --request-id "AQQWSDIR-000000000$ws_probe" -- true
     ws_rc=$(cat "$work/variant.workdir_$ws_probe.rc")
     if [ "$ws_rc" != 2 ]; then
         printf 'records-contract workdir %s: a non-absolute workdir must be refused with 2, got %s\n' \
             "$ws_probe" "$ws_rc" >&2
         failures=$((failures + 1))
     fi
+    # The REASON, not just the class.  Six different values all exiting 2 does not
+    # show that the path rule rejected them: an earlier guard (request-id shape,
+    # label, group) reaching 2 first would look identical -- and with a fresh
+    # request id per probe a "record already used" refusal can no longer mask it
+    # either.  Measured 2026-12-19: making normalize_workdir refuse EVERY value
+    # left this block green, because nothing looked at what it said.
+    if ! grep -qF 'working directory must be absolute' "$work/variant.workdir_$ws_probe.err"; then
+        printf 'records-contract workdir %s: exit 2 came from something other than the path rule: %s\n' \
+            "$ws_probe" "$(head -1 "$work/variant.workdir_$ws_probe.err")" >&2
+        failures=$((failures + 1))
+    fi
+    if ! grep -qxF 'agentq-server: reason=protocol_error' "$work/variant.workdir_$ws_probe.err"; then
+        printf 'records-contract workdir %s: the refusal carries no reason line\n' "$ws_probe" >&2
+        failures=$((failures + 1))
+    fi
 done
+# Positive control for the block above: a real absolute directory must NOT be
+# refused by the path rule.  Without it "refuse everything" passes all six red
+# rows -- the same two-direction rule smoke/19 applies to its charset guard.
+cases=$((cases + 1))
+run_case variant workdir_ok submit --workdir "$work/variant" --request-id AQQWSDIR-OK-000000001 -- true
+if grep -qF 'working directory must be absolute' "$work/variant.workdir_ok.err"; then
+    printf '%s\n' 'records-contract workdir positive control: an existing absolute workdir was refused by the path rule' >&2
+    failures=$((failures + 1))
+fi
 
 # --------------------------------------------------------------- summary
 if [ "$failures" -ne 0 ]; then
@@ -481,9 +539,9 @@ fi
 # evidence (noted by a review 2026-12-04).  The floor is the count measured
 # today; ADDING cases must raise it, and REMOVING cases is a deliberate edit
 # that has to lower this line in the same diff.
-if [ "$cases" -lt 39 ]; then
+if [ "$cases" -lt 41 ]; then
     printf 'records-contract: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 39 >&2
+        "$cases" 41 >&2
     exit 1
 fi
 printf 'records-contract checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"

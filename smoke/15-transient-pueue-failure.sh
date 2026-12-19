@@ -366,6 +366,20 @@ if ! grep -qx 'agentq-server: reason=protocol_error' "$work/replay.stderr"; then
     note 'a tombstone-only replay did not carry reason=protocol_error'
     failures=$((failures + 1))
 fi
+# The exit code must be the protocol class (2), not merely "not 0": the contract
+# table in CLAUDE.md gives 2 its meaning, and a plain 1 would read as "general
+# failure" to every caller.  And the MESSAGE must name the cause -- without it
+# the same assertions are satisfied by an unrelated refusal (measured
+# 2026-12-19: answering `unknown AgentQ task id` instead kept every assertion
+# in this block green).
+if [ "$replay_status" -ne 2 ]; then
+    note "a tombstone-only replay exited $replay_status while Pueue was unreadable, expected 2"
+    failures=$((failures + 1))
+fi
+if ! grep -qF 'cannot inspect Pueue' "$work/replay.stderr"; then
+    note "a tombstone-only replay did not say the queue was unreadable: $(head -1 "$work/replay.stderr")"
+    failures=$((failures + 1))
+fi
 
 # The OTHER direction, and the reason the two grades exist: the same marker with
 # only an ACCEPTED RECORD behind it must NOT replay while Pueue is unreadable.
@@ -395,6 +409,14 @@ if [ "$(jq -r '.reused' <<<"$record_output" 2>/dev/null)" = true ]; then
 fi
 if [ "$record_status" -eq 0 ]; then
     note "a record-only marker exited 0 while Pueue was unreadable; only a tombstone proves the task is gone"
+    failures=$((failures + 1))
+fi
+if [ "$record_status" -ne 2 ]; then
+    note "a record-only replay exited $record_status while Pueue was unreadable, expected 2"
+    failures=$((failures + 1))
+fi
+if ! grep -qF 'cannot inspect Pueue' "$work/record.stderr"; then
+    note "a record-only replay did not say the queue was unreadable: $(head -1 "$work/record.stderr")"
     failures=$((failures + 1))
 fi
 

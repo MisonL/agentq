@@ -679,6 +679,17 @@ STUB
             printf '%s\n' 'sandbox-daemon-reaper: status printed "pueued: not running" about a daemon it could not see -- an unknown verdict must not read as a negative one' >&2
             failures=$((failures + 1))
         fi
+        # ... and it must SAY that the verdict is unknown.  The negative
+        # assertion above is satisfied by silence, by an empty output, and by a
+        # made-up "running" -- measured 2026-12-19: replacing the unknown branch
+        # with `:` (exit 0, no output) left this check green.  The file's own
+        # header promises that a host whose ps cannot be used "stops and says
+        # so instead of guessing", so the words are part of the contract.
+        if ! grep -qi 'unknown' "$work/status-blind.out"; then
+            printf 'sandbox-daemon-reaper: status did not say its verdict was unknown: %s\n' \
+                "$(head -2 "$work/status-blind.out" | tr '\n' '|')" >&2
+            failures=$((failures + 1))
+        fi
     fi
 
 fi

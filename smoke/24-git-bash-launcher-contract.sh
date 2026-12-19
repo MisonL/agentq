@@ -242,6 +242,22 @@ if [ "$status" -ne 7 ]; then
     printf 'git-bash-launcher sshp: exit status is %s, expected the child status 7 -- the launcher swallowed it\n' "$status" >&2
     failures=$((failures + 1))
 fi
+# The same two directions for sshp.  Until 2026-12-19 sshp was only checked with
+# 7, so a launcher that hard-wired `exit 7` (or `|| exit 7` turning every
+# outcome into 7) passed both this and every argv assertion above.  A success (0)
+# and a code that is not 7 prove the status is actually carried through.
+status=$(PS_EXIT=0 run_launcher sshp)
+cases=$((cases + 1))
+if [ "$status" -ne 0 ]; then
+    printf 'git-bash-launcher sshp: exit status is %s, expected the child status 0\n' "$status" >&2
+    failures=$((failures + 1))
+fi
+status=$(PS_EXIT=3 run_launcher sshp)
+cases=$((cases + 1))
+if [ "$status" -ne 3 ]; then
+    printf 'git-bash-launcher sshp: exit status is %s, expected the child status 3\n' "$status" >&2
+    failures=$((failures + 1))
+fi
 
 if [ "$failures" -ne 0 ]; then
     printf 'git-bash-launcher-contract: %s failure(s)\n' "$failures" >&2

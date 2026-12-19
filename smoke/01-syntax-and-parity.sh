@@ -2660,6 +2660,46 @@ else
     done
 fi
 
+# The `workflows:` filter matches a workflow by its NAME, not by filename.  A
+# rename in ci.yml therefore makes the repair workflow never trigger -- silently,
+# with nothing red anywhere, which is worse than the loop the rule above blocks.
+# So the two ends of that coupling are compared, not assumed.  What is asserted is
+# CONSISTENCY between the file and the filter; that GitHub matches `workflows:`
+# against the name (and not the filename) remains a platform contract.
+ci_workflow_name() { # $1=file -> the first top-level `name:` value
+    awk '
+        /^name:[[:space:]]*/ {
+            line = $0
+            sub(/^name:[[:space:]]*/, "", line)
+            gsub(/^["'\''"]|["'\''"]$/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            print line
+            exit
+        }
+    ' "$1"
+}
+if [ "$(ci_workflow_name "$root/.github/workflows/ci.yml")" != "ci" ]; then
+    printf 'release-gate FAILED (.github/workflows/ci.yml is named [%s]; ci-rerun-cancelled.yml triggers on workflows: ["ci"] and would never fire for it)\n' \
+        "$(ci_workflow_name "$root/.github/workflows/ci.yml")" >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+# Calibration of the reader itself: the shape variants that are still `ci` must
+# all read as `ci`, and a name that is not ci must not.
+release_gate_name_fixture=$(mktemp "${TMPDIR:-/tmp}/agentq-ci-name.XXXXXX")
+for release_gate_name_shape in 'name: ci' 'name: "ci"' "name: 'ci'" 'name: ci   '; do
+    printf '%s\n' "$release_gate_name_shape" >"$release_gate_name_fixture"
+    if [ "$(ci_workflow_name "$release_gate_name_fixture")" != ci ]; then
+        printf 'release-gate FAILED (its ci-name reader cannot parse [%s])\n' "$release_gate_name_shape" >&2
+        release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+    fi
+done
+printf '%s\n' 'name: continuous-integration' >"$release_gate_name_fixture"
+if [ "$(ci_workflow_name "$release_gate_name_fixture")" = ci ]; then
+    printf '%s\n' 'release-gate FAILED (its ci-name reader matched a name that is not ci)' >&2
+    release_gate_ci_gaps=$((release_gate_ci_gaps + 1))
+fi
+rm -f "$release_gate_name_fixture"
+
 # The repair workflow must CALL its script too, for the same reason: logic that
 # lives in two places drifts, and logic inline in YAML cannot be driven by a
 # test.  Calibrated the same way (a comment that names the script is not a call).

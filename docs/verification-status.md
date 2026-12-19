@@ -884,3 +884,59 @@ daemon 时会走 `launchctl kickstart gui/<uid>/com.agentq.pueued`——那是�
 | `35-client-differential` | 109 | **119** |
 
 （`27-record-write-paths` 182、`18` 39、`20` 47、`24` 26、`28` 11、`32` 34 与上表一致。）
+
+### 2026-12-19 补记：发布门禁与自动修复（0.1.90–0.1.95）
+
+上面各行写于这些改动之前。这一段记的是**发布门禁自身**现在由哪些检查钉住，以及不证明什么。
+
+**0.1.90** 把「tag 必须指向一个 ci 已经通过的提交」加进门禁，内联在 `release.yml` 与 `npm.yml`
+两份 workflow 里。`smoke/01` 用 `release_gate_reads`（一条非注释行必须同时出现端点与查询字段）
+钉住两份都问 `actions/workflows/ci.yml/runs` + `head_sha`，并做双向校准（只出现在注释里的
+提及不算）。同一版本：`smoke/12` 新增临时文件模式用例（POSIX 侧断言 `-rw-------`，非 POSIX 侧
+诚实标 `NOT-covered(needs-non-Windows)`）；`smoke/03` 新增「Stashed 任务必须可 remove 而不是
+kill」；`smoke/07` 的丢响应取消确认改成两条通道都试并自报走了哪条。
+
+**0.1.92** 内联逻辑搬进 `scripts/require-green-ci.sh`（两份副本已经出现漂移面），并把三种结局
+分开：成功 / 有作业真的 `failure`（立即失败）/ 只有作业 `cancelled`（继续等，由
+`ci-rerun-cancelled.yml` 重跑）。`smoke/31` 用假 `gh` 驱动**真实脚本**覆盖这些分支，断言查询
+携带被问的那个 SHA、必须问每作业结论；`smoke/01` 改为钉「谁调用它、调用时带 `"$GITHUB_SHA"`」
+（把 workflow 的 `run:` 换成 echo 同一句话 → 红；脚本去掉 `head_sha` → 两份 workflow 各报一条）。
+
+**0.1.93–0.1.95**：修复决策搬进 `scripts/ci-repair.sh`（`smoke/31` 新增修复矩阵：忽略
+pull_request、被取代的旧运行不重跑、有作业真失败不重跑、只有取消则 POST、第三次放弃、步骤
+读不出不盲跑、ci 绿且确实停在门禁才续跑、无可续跑不发任何 POST、id 为 `null` 只 warn）；
+两处「API 没回答」与「API 说没有」折成同一种结果被拆开（四条故障注入用例，各自有红证）；
+`smoke/01` 另加两条结构规则：`ci-rerun-cancelled.yml` 的 `workflows:` 必须**恰好**是 `ci`
+（否则是无限重跑循环），以及脚本里的 `GATE_STEP_NAME` 必须在两份 tag workflow 里都有同名步骤
+（改名会让脚本静默永不续跑）。
+
+**不证明**：① GitHub API 的真实响应形状——`gh` 是桩，断言的是脚本对这些形状的决策；
+② `rerun-failed-jobs` / `rerun` 端点的真实语义（只能在真实 Actions 上验证；`ci-rerun-cancelled`
+在 0.1.94 的 macos 取消上真实跑过一次重跑，但「续跑卡住的 release」那一半截至 0.1.95 只在桩
+矩阵里验过，因为那几次 release/npm 一直在等、从未真失败）；③ macOS runner 为什么会被取消
+（GitHub 侧，非本仓可控）；④ `workflow_run` 的 `workflows:` 是否真按 GitHub 文档所说匹配 workflow **name**
+（`smoke/01` 现在只钉住**两端一致**——`ci.yml` 改名会红——匹配语义本身是平台约定，未独立验证）。
+
+### 2026-12-19（0.1.96）检查自身的假绿修复：断言的对象对不对
+
+这一版不改部署行为，只修「检查比它声称的窄」。逐条与红证见 CHANGELOG `v0.1.96`
+的验证行；这里记**当前**口径与计数：
+
+| 检查 | 现在钉住什么（新增/收紧） | 实测计数 |
+| --- | --- | --- |
+| `01` | `ci.yml` 的 `name:` 必须与 `ci-rerun-cancelled.yml` 的 `workflows:` **两端一致**（改名会让修复工作流静默不触发）；读者自校准 | — |
+| `14` | Windows 协议探针（两个实现）确实路由经过共享命令行；`--stdin-script` 的真实拒绝点是 base64 长度守卫；站点 2 不再虚增 `sites` | `sites=9` |
+| `15` | 可重放失败必须是退出码 `2` 且说清 `cannot inspect Pueue`，不是仅「非 0」 | — |
+| `17` | `BatchMode=yes/no` 真的上了 ssh 命令行；askpass 程序真的被调用；**平台探针**用例（不定平台）证明凭据在探针之前就位；配置了来源但失败时的解释文案 | `cases=13` |
+| `18` | 好记录必须被**接受**（绝对判据，不是两侧互比）；旧布局隔离必须成功且字节不变；workdir 拒绝必须来自路径规则 + 正控 | `cases=41` |
+| `23` | 持久化移动三步的**顺序**与 `MoveFileEx` 调用点的标志；三个必填参数各自的空值拒绝 | `cases=11` |
+| `24` | `sshp` 的退出码透传补上成功方向与非 7 非零码 | `cases=28` |
+| `26` | 并发收敛分支由 `.recovered` + 桩哨兵确认；CRLF 桩有「确实写出行内 CR」的阳性对照 | `cases=165` |
+| `27` | 隔离目录 0700 在 `umask 022` 下断言（不再依赖调用方 umask）；墓碑保留期按**文件名**核对 | `cases=211` |
+| `28` | `wait --timeout` 的信号响应用例加 5 秒时限；sshp 探针的 pid 读不到时计失败而不是跳过 | `cases=12` |
+| `30` | `status` 在 ps 不可读时必须明说 `unknown`（否定断言可被静默输出满足） | `cases=24` |
+
+**仍有余量、未在这一版收紧的**（已在 `docs/PLAN.md` 记下）：`22` 的启动器侧
+`Set-AgentQUserEnvironment` 拷贝、`25` 的「平台闸门在任何写入之前」、`29` 的 jq 程序
+身份下限、`30` 的 `fetch_verified` 哈希校验（`status` 的未知结论已在本版补上）。
+它们的共同点与上表相同：检查存在，但被断言的对象比声称的窄。
