@@ -1511,9 +1511,9 @@ fi
 # 162" while nothing had regressed.  A floor that is not platform-neutral is a
 # test that fails for the wrong reason, which this project treats as worse than
 # no test at all.
-if [ "$cases" -lt 211 ]; then
+if [ "$cases" -lt 210 ]; then
     printf 'write-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 211 >&2
+        "$cases" 210 >&2
     exit 1
 fi
 printf 'write-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"

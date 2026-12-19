@@ -1704,10 +1704,13 @@ fi
 # macOS number -- so the linux job failed with "only 157 case(s) ran, below the
 # 162" while nothing had regressed.  A floor that is not platform-neutral is a
 # test that fails for the wrong reason, which this project treats as worse than
-# no test at all.
-if [ "$cases" -lt 161 ]; then
+# no test at all.  The SAME mistake was made again on
+# 2026-12-19 (162 -> 165 written from the macOS branch; linux ran 160 and the
+# job failed) -- the lesson had been written down and not applied, which is why
+# this note now names the numbers: macOS 165, linux 160, floor 160.
+if [ "$cases" -lt 160 ]; then
     printf 'read-paths: only %s case(s) ran, below the %s recorded when this check last grew; a block of cases disappeared\n' \
-        "$cases" 161 >&2
+        "$cases" 160 >&2
     exit 1
 fi
 printf 'read-paths checks passed: cases=%s reason-gaps=%s\n' "$cases" "$reason_gaps"
